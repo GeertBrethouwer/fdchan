@@ -77,6 +77,21 @@ static void write_restart(Solver& S, const std::string& file) {
 #endif
 }
 
+// the box of a restart file (d[0] = lx, d[1] = lz) against the input: equal to 1e-5 (relative), so that a rounded
+// value in the input (e.g. lx = 25.13274 for 8 pi = 25.132741228...) is accepted; a note when they are not equal
+static void check_box(const double* d, const Solver& S) {
+  const double ex = std::abs(d[0] - S.P.lx) / S.P.lx, ez = std::abs(d[1] - S.P.lz) / S.P.lz;
+  char m[320];
+  if (ex > 1e-5 || ez > 1e-5) {
+    std::snprintf(m, sizeof(m), "restart file has another box (lx = %.10g, lz = %.10g) than the input (lx = %.10g, lz = %.10g)",
+                  d[0], d[1], S.P.lx, S.P.lz);
+    fatal(m);
+  }
+  if ((ex > 1e-14 || ez > 1e-14) && g_comm.root())
+    std::printf("note      the restart file has lx = %.17g, lz = %.17g; the run uses those of the input (lx = %.17g, lz = %.17g)\n",
+                d[0], d[1], S.P.lx, S.P.lz);
+}
+
 static void read_restart(Solver& S, const std::string& file) {
   int hdr[4];
   double d[3];
@@ -94,12 +109,7 @@ static void read_restart(Solver& S, const std::string& file) {
   MPI_File_read_at(fh, 16, d, 3, MPI_DOUBLE, MPI_STATUS_IGNORE);
   if (hdr[0] != S.nx || hdr[1] != S.ny || hdr[2] != S.nzg || hdr[3] != int(sizeof(real)))
     fatal("restart file does not match the grid or the precision");
-  if (std::abs(d[0] - S.P.lx) > 1e-10 * S.P.lx || std::abs(d[1] - S.P.lz) > 1e-10 * S.P.lz) {
-    char m[256];
-    std::snprintf(m, sizeof(m), "restart file has another box (lx = %.10g, lz = %.10g) than the input (lx = %.10g, lz = %.10g)",
-                  d[0], d[1], S.P.lx, S.P.lz);
-    fatal(m);
-  }
+  check_box(d, S);
   {
     MPI_Offset sz;
     MPI_File_get_size(fh, &sz);
@@ -115,12 +125,7 @@ static void read_restart(Solver& S, const std::string& file) {
   if (std::fread(hdr, sizeof(int), 4, f) != 4 || std::fread(d, sizeof(double), 3, f) != 3) fatal("restart header");
   if (hdr[0] != S.nx || hdr[1] != S.ny || hdr[2] != S.nzg || hdr[3] != int(sizeof(real)))
     fatal("restart file does not match the grid or the precision");
-  if (std::abs(d[0] - S.P.lx) > 1e-10 * S.P.lx || std::abs(d[1] - S.P.lz) > 1e-10 * S.P.lz) {
-    char m[256];
-    std::snprintf(m, sizeof(m), "restart file has another box (lx = %.10g, lz = %.10g) than the input (lx = %.10g, lz = %.10g)",
-                  d[0], d[1], S.P.lx, S.P.lz);
-    fatal(m);
-  }
+  check_box(d, S);
   std::fseek(f, 0, SEEK_END);
   fsize = std::ftell(f);
   std::fseek(f, 40, SEEK_SET);
