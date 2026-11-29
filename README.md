@@ -35,7 +35,8 @@ halo exchanges with the two neighbouring ranks; the pressure is solved after an 
 (two per RK stage). x-FFTs and the compact y-solves are local. Results are identical (to round-off) for any number
 of ranks, and restart files can be read on a different number of ranks. With `NCCL=1` (GPU builds) the halo
 exchanges and all-to-alls go through NCCL (RCCL on AMD), which uses NVLink between the GPUs of a node and runs on
-the solver stream; MPI still starts the ranks and does the reductions and restart files.
+the solver stream; MPI still starts the ranks and does the reductions and restart files (every rank reads and
+writes its own part of the file, independent MPI-IO: no restart data goes over the network between the ranks).
 
 **Status:** the CUDA and HIP builds have not been compiled yet (no GPU compiler was available where the code was
 written; [Test.md](Test.md) describes the tests on Arrhenius); the CPU build runs exactly the same kernel code and is tested, with 1–4 MPI ranks. An implicit
