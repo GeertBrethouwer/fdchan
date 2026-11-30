@@ -21,6 +21,29 @@ using namespace fd;
 // Restart file: header (4 ints: nx, ny, nz (global), sizeof(real); 3 doubles: lx, lz, t), then u, v, w and the
 // nscal scalars as global complex arrays (ny, nz, nkx), the same layout for any number of ranks. A file with fewer
 // scalars (e.g. from a run without scalars) can be read: the missing scalars are initialised as given by sinit.
+// With MPI every rank reads and writes its own part of the file itself (independent MPI-IO, one contiguous block
+// of nz x nkx values per y and field), without collective MPI-IO: the collective calls exchange the data between
+// the ranks over the network, and that hung on Arrhenius (libfabric cxi: "cxil_map: write error" ... "Map of recv
+// buffer failed") while reading a restart file on two nodes.
+#ifdef FD_MPI
+// read (rd = true) or write the part of rank of field c: rows y = 0..ny-1 of (nz, nkx) at z0
+static void rw_field(MPI_File fh, const Solver& S, int c, cplx* a, bool rd) {
+  const MPI_Datatype T = sizeof(real) == 8 ? MPI_DOUBLE : MPI_FLOAT;
+  const MPI_Offset field = MPI_Offset(S.ny) * S.nzg * S.nkx * 2 * MPI_Offset(sizeof(real));
+  const MPI_Offset row = MPI_Offset(S.nzg) * S.nkx * 2 * MPI_Offset(sizeof(real));
+  const MPI_Offset off0 = MPI_Offset(S.z0) * S.nkx * 2 * MPI_Offset(sizeof(real));
+  const size_t n = size_t(S.nz) * size_t(S.nkx);  // complex values per row
+  for (int j = 0; j < S.ny; ++j) {
+    const MPI_Offset off = 40 + c * field + j * row + off0;
+    MPI_Status st;
+    int rc = rd ? MPI_File_read_at(fh, off, a + size_t(j) * n, int(2 * n), T, &st)
+                : MPI_File_write_at(fh, off, a + size_t(j) * n, int(2 * n), T, &st);
+    int cnt = 0;
+    if (rc == MPI_SUCCESS) MPI_Get_count(&st, T, &cnt);
+    if (rc != MPI_SUCCESS || cnt != int(2 * n)) fatal(rd ? "restart file: read error" : "restart file: write error");
+  }
+}
+#endif
 static void write_restart(Solver& S, const std::string& file) {
   const int nf = 3 + S.nsc;
   std::vector<std::vector<cplx>> h;
@@ -38,17 +61,7 @@ static void write_restart(Solver& S, const std::string& file) {
     MPI_File_write_at(fh, 0, hdr, 4, MPI_INT, MPI_STATUS_IGNORE);
     MPI_File_write_at(fh, 16, d, 3, MPI_DOUBLE, MPI_STATUS_IGNORE);
   }
-  const MPI_Datatype T = sizeof(real) == 8 ? MPI_DOUBLE : MPI_FLOAT;
-  int gs[3] = {S.ny, S.nzg, 2 * S.nkx}, ls[3] = {S.ny, S.nz, 2 * S.nkx}, st[3] = {0, S.z0, 0};
-  MPI_Datatype sub;
-  MPI_Type_create_subarray(3, gs, ls, st, MPI_ORDER_C, T, &sub);
-  MPI_Type_commit(&sub);
-  const MPI_Offset field = MPI_Offset(S.ny) * S.nzg * S.nkx * 2 * sizeof(real);
-  for (int c = 0; c < nf; ++c) {
-    MPI_File_set_view(fh, 40 + c * field, T, sub, "native", MPI_INFO_NULL);
-    MPI_File_write_all(fh, h[size_t(c)].data(), int(2 * h[size_t(c)].size()), T, MPI_STATUS_IGNORE);
-  }
-  MPI_Type_free(&sub);
+  for (int c = 0; c < nf; ++c) rw_field(fh, S, c, h[size_t(c)].data(), false);
   MPI_File_close(&fh);
   g_comm.barrier();
   if (g_comm.root()) std::rename(tmp.c_str(), file.c_str());
@@ -64,6 +77,21 @@ static void write_restart(Solver& S, const std::string& file) {
 #endif
 }
 
+// the box of a restart file (d[0] = lx, d[1] = lz) against the input: equal to 1e-5 (relative), so that a rounded
+// value in the input (e.g. lx = 25.13274 for 8 pi = 25.132741228...) is accepted; a note when they are not equal
+static void check_box(const double* d, const Solver& S) {
+  const double ex = std::abs(d[0] - S.P.lx) / S.P.lx, ez = std::abs(d[1] - S.P.lz) / S.P.lz;
+  char m[320];
+  if (ex > 1e-5 || ez > 1e-5) {
+    std::snprintf(m, sizeof(m), "restart file has another box (lx = %.10g, lz = %.10g) than the input (lx = %.10g, lz = %.10g)",
+                  d[0], d[1], S.P.lx, S.P.lz);
+    fatal(m);
+  }
+  if ((ex > 1e-14 || ez > 1e-14) && g_comm.root())
+    std::printf("note      the restart file has lx = %.17g, lz = %.17g; the run uses those of the input (lx = %.17g, lz = %.17g)\n",
+                d[0], d[1], S.P.lx, S.P.lz);
+}
+
 static void read_restart(Solver& S, const std::string& file) {
   int hdr[4];
   double d[3];
@@ -77,16 +105,11 @@ static void read_restart(Solver& S, const std::string& file) {
   MPI_File fh;
   if (MPI_File_open(g_comm.comm, file.c_str(), MPI_MODE_RDONLY, MPI_INFO_NULL, &fh) != MPI_SUCCESS)
     fatal(("cannot open restart file " + file).c_str());
-  MPI_File_read_at_all(fh, 0, hdr, 4, MPI_INT, MPI_STATUS_IGNORE);
-  MPI_File_read_at_all(fh, 16, d, 3, MPI_DOUBLE, MPI_STATUS_IGNORE);
+  MPI_File_read_at(fh, 0, hdr, 4, MPI_INT, MPI_STATUS_IGNORE);
+  MPI_File_read_at(fh, 16, d, 3, MPI_DOUBLE, MPI_STATUS_IGNORE);
   if (hdr[0] != S.nx || hdr[1] != S.ny || hdr[2] != S.nzg || hdr[3] != int(sizeof(real)))
     fatal("restart file does not match the grid or the precision");
-  if (std::abs(d[0] - S.P.lx) > 1e-10 * S.P.lx || std::abs(d[1] - S.P.lz) > 1e-10 * S.P.lz) {
-    char m[256];
-    std::snprintf(m, sizeof(m), "restart file has another box (lx = %.10g, lz = %.10g) than the input (lx = %.10g, lz = %.10g)",
-                  d[0], d[1], S.P.lx, S.P.lz);
-    fatal(m);
-  }
+  check_box(d, S);
   {
     MPI_Offset sz;
     MPI_File_get_size(fh, &sz);
@@ -94,16 +117,7 @@ static void read_restart(Solver& S, const std::string& file) {
   }
   nread = int(std::min<long long>(nf, (fsize - 40) / field));
   if (nread < 3) fatal("restart file too short");
-  const MPI_Datatype T = sizeof(real) == 8 ? MPI_DOUBLE : MPI_FLOAT;
-  int gs[3] = {S.ny, S.nzg, 2 * S.nkx}, ls[3] = {S.ny, S.nz, 2 * S.nkx}, st[3] = {0, S.z0, 0};
-  MPI_Datatype sub;
-  MPI_Type_create_subarray(3, gs, ls, st, MPI_ORDER_C, T, &sub);
-  MPI_Type_commit(&sub);
-  for (int c = 0; c < nread; ++c) {
-    MPI_File_set_view(fh, 40 + c * MPI_Offset(field), T, sub, "native", MPI_INFO_NULL);
-    MPI_File_read_all(fh, h[size_t(c)].data(), int(2 * h[size_t(c)].size()), T, MPI_STATUS_IGNORE);
-  }
-  MPI_Type_free(&sub);
+  for (int c = 0; c < nread; ++c) rw_field(fh, S, c, h[size_t(c)].data(), true);
   MPI_File_close(&fh);
 #else
   std::FILE* f = std::fopen(file.c_str(), "rb");
@@ -111,12 +125,7 @@ static void read_restart(Solver& S, const std::string& file) {
   if (std::fread(hdr, sizeof(int), 4, f) != 4 || std::fread(d, sizeof(double), 3, f) != 3) fatal("restart header");
   if (hdr[0] != S.nx || hdr[1] != S.ny || hdr[2] != S.nzg || hdr[3] != int(sizeof(real)))
     fatal("restart file does not match the grid or the precision");
-  if (std::abs(d[0] - S.P.lx) > 1e-10 * S.P.lx || std::abs(d[1] - S.P.lz) > 1e-10 * S.P.lz) {
-    char m[256];
-    std::snprintf(m, sizeof(m), "restart file has another box (lx = %.10g, lz = %.10g) than the input (lx = %.10g, lz = %.10g)",
-                  d[0], d[1], S.P.lx, S.P.lz);
-    fatal(m);
-  }
+  check_box(d, S);
   std::fseek(f, 0, SEEK_END);
   fsize = std::ftell(f);
   std::fseek(f, 40, SEEK_SET);
