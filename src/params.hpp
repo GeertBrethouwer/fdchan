@@ -37,7 +37,7 @@ struct Params {
   double cfl = 1.2, cfl_visc = 2.0;
   int rk_stages = 3;  // low-storage RK3: 3 stages (Wray) or 4 stages (SIMSON user guide, Table 5.1)
   // initial condition
-  std::string init_type = "laminar";  // laminar | noise | mode | restart
+  std::string init_type = "laminar";  // laminar | noise | zero | zero_noise | mode | restart
   double init_amp = 0.1;
   int init_seed = 1;
   int mode_kx = 1, mode_kz = 0;
@@ -186,6 +186,9 @@ struct Params {
     std::printf("time      nstep = %ld, tmax = %g, fixed_dt = %d, dt = %g, cfl = %g, cfl_visc = %g, rk_stages = %d\n",
                 nstep, tmax, int(fixed_dt), dt, cfl, cfl_visc, rk_stages);
     std::printf("init      %s, amp = %g\n", init_type.c_str(), init_amp);
+    if ((init_type == "zero" || init_type == "zero_noise") && forcing == "cfr")
+      std::printf("          note: no flow at t = 0, but forcing = cfr imposes U_b = %g from the first step on "
+                  "(impulsive start; forcing = cpg with dpdx = 0 for a flow driven only by buoyancy)\n", ubulk);
     if (iout_samples > 0 || tout_samples > 0) {
       std::printf("samples   restart files restart_t<time>.bin in %s,", samples_dir.c_str());
       if (iout_samples > 0) std::printf(" every %d steps", iout_samples);
