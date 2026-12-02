@@ -1883,7 +1883,9 @@ class Solver {
   void init_flow() {
     std::vector<cplx> hu(size_t(nsp), cplx(0, 0)), hv = hu, hw = hu;
     auto at = [&](int i, int k, int j) { return size_t((idx(j) * nz + k) * nkx + i); };
-    const double ul = (P.forcing == "cfr") ? 1.5 * P.ubulk : 0.5 * P.re * P.dpdx;
+    // zero, zero_noise: no mean flow (zero_noise: plus the disturbance of noise)
+    const bool zero = P.init_type == "zero" || P.init_type == "zero_noise";
+    const double ul = zero ? 0.0 : (P.forcing == "cfr") ? 1.5 * P.ubulk : 0.5 * P.re * P.dpdx;
     for (int j = 0; j < ny; ++j)
       for (int k = 0; k < nz; ++k) hu[at(0, k, j)] = cplx(real(ul * (1 - y[size_t(j)] * y[size_t(j)])), 0);
     if (P.init_type == "mode") {
@@ -1930,7 +1932,7 @@ class Solver {
           hw[at(i, k, j)] = cplx(real(ww.real()), real(ww.imag()));
         }
       }
-    } else if (P.init_type == "noise") {
+    } else if (P.init_type == "noise" || P.init_type == "zero_noise") {
       // random large-scale modes: |kx index| <= 4, |kz index| <= 4, smooth in y
       // init_amp is the rms of the perturbation (average of the three components over the channel)
       std::mt19937 g(unsigned(P.init_seed));
@@ -1977,12 +1979,14 @@ class Solver {
         hv[a] = cplx(real(sc * pv[a].real()), real(sc * pv[a].imag()));
         hw[a] = cplx(real(sc * pw[a].real()), real(sc * pw[a].imag()));
       }
-    } else if (P.init_type != "laminar") {
-      fatal("init_type must be laminar, noise, mode or restart");
+    } else if (P.init_type != "laminar" && P.init_type != "zero") {
+      fatal("init_type must be laminar, noise, zero, zero_noise, mode or restart");
     }
     set_fields(hu, hv, hw);
     project_current();
-    if (P.forcing == "cfr") cfr_correct();
+    // zero, zero_noise: the field stays without mean flow at t = 0 (with cfr the flow rate is imposed from the
+    // first step on)
+    if (P.forcing == "cfr" && !zero) cfr_correct();
     for (int n = 0; n < nsc; ++n) init_scalar(n);
   }
 
