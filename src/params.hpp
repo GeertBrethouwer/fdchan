@@ -48,6 +48,7 @@ struct Params {
   std::string data_dir = "data";
   int iout_log = 100, iout_stats = 0, iout_save_stats = 0, iout_restart = 0;
   double tstats_start = 0;
+  bool stats_restart = true;  // init_type = restart: continue the averages of <restart_file>.stats (if present)
   // numbered restart files (time samples, e.g. for spectra): <samples_dir>/restart_t<time>.bin every iout_samples
   // steps and/or every tout_samples of simulation time, from tsamples_start on (0: off)
   int iout_samples = 0;
@@ -143,7 +144,7 @@ struct Params {
     S("init_type", init_type); D("init_amp", init_amp); I("init_seed", init_seed); I("mode_kx", mode_kx);
     I("mode_kz", mode_kz); S("restart_file", restart_file); S("mode_file", mode_file); B("reset_time", reset_time);
     S("data_dir", data_dir); I("iout_log", iout_log); I("iout_stats", iout_stats);
-    I("iout_save_stats", iout_save_stats); I("iout_restart", iout_restart); D("tstats_start", tstats_start);
+    I("iout_save_stats", iout_save_stats); I("iout_restart", iout_restart); D("tstats_start", tstats_start); B("stats_restart", stats_restart);
     I("iout_samples", iout_samples); D("tout_samples", tout_samples); D("tsamples_start", tsamples_start);
     S("samples_dir", samples_dir);
     I("mode_log_kx", mode_log_kx); I("mode_log_kz", mode_log_kz); B("timing", timing); B("timing_sync", timing_sync); B("fuse_y", fuse_y); B("overlap_scalars", overlap_scalars); I("p_chunks", p_chunks); S("comm_backend", comm_backend); I("nthreads", nthreads);

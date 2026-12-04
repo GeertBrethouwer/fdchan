@@ -1,7 +1,9 @@
 // FDCHAN main program: [mpirun -n P] fdchan [input file, default input.txt]
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -246,6 +248,61 @@ int main(int argc, char** argv) {
   std::vector<double> st(size_t(NQ) * S.ny, 0.0);
   double tsum = 0;
   long nsamp = 0;
+  // the running sums of the statistics -> <restart file>.stats, written with every restart file, so that a run
+  // started from it continues the same time average (stats_restart, as HiCHAN). Binary: "FDSTATS1", int ny,
+  // int NQ, int64 samples, double averaging time, double sums[ny][NQ]. Written by rank 0 (it has all sums).
+  auto write_stats_state = [&](const std::string& file) {
+    if (!root) return;
+    const std::string fn = file + ".stats", tmp = fn + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    bool ok = f != nullptr;
+    if (ok) {
+      const int hd[2] = {S.ny, NQ};
+      const long long ns = nsamp;
+      ok = std::fwrite("FDSTATS1", 1, 8, f) == 8 && std::fwrite(hd, sizeof(int), 2, f) == 2 &&
+           std::fwrite(&ns, sizeof(ns), 1, f) == 1 && std::fwrite(&tsum, sizeof(double), 1, f) == 1 &&
+           std::fwrite(st.data(), sizeof(double), st.size(), f) == st.size();
+      ok = (std::fclose(f) == 0) && ok;
+    }
+    if (ok) ok = std::rename(tmp.c_str(), fn.c_str()) == 0;
+    if (!ok) std::printf("WARNING   could not write %s (statistics state); a previous file, if any, was kept\n", fn.c_str());
+  };
+  // continue the time average of the run that wrote <restart_file>.stats (all ranks get the sums)
+  auto read_stats_state = [&](const std::string& file) {
+    std::vector<double> buf(st.size() + 2, 0.0);  // sums, averaging time, samples
+    if (root) {
+      const std::string fn = file + ".stats";
+      std::FILE* f = std::fopen(fn.c_str(), "rb");
+      if (!f) {
+        std::printf("stats     no %s: the averaging starts anew\n", fn.c_str());
+      } else {
+        char mg[8];
+        int hd[2] = {0, 0};
+        long long ns = 0;
+        double ts = 0;
+        bool ok = std::fread(mg, 1, 8, f) == 8 && std::memcmp(mg, "FDSTATS1", 8) == 0 &&
+                  std::fread(hd, sizeof(int), 2, f) == 2;
+        if (ok && (hd[0] != S.ny || hd[1] != NQ)) {
+          std::printf("stats     %s has another ny or number of scalars: the averaging starts anew\n", fn.c_str());
+        } else if (ok && std::fread(&ns, sizeof(ns), 1, f) == 1 && std::fread(&ts, sizeof(double), 1, f) == 1 &&
+                   std::fread(buf.data(), sizeof(double), st.size(), f) == st.size()) {
+          buf[st.size()] = ts;
+          buf[st.size() + 1] = double(ns);
+          std::printf("stats     continuing the average of %s: %lld samples, averaging time %.6g\n", fn.c_str(), ns, ts);
+        } else {
+          std::fill(buf.begin(), buf.end(), 0.0);
+          std::printf("WARNING   could not read %s: the averaging starts anew\n", fn.c_str());
+        }
+        std::fclose(f);
+      }
+      std::fflush(stdout);
+    }
+    g_comm.allsum(buf);  // only rank 0 has non-zero values: a broadcast
+    std::copy(buf.begin(), buf.begin() + std::ptrdiff_t(st.size()), st.begin());
+    tsum = buf[st.size()];
+    nsamp = long(buf[st.size() + 1] + 0.5);
+  };
+  if (P.init_type == "restart" && P.stats_restart && !P.reset_time) read_stats_state(P.restart_file);
   auto sample = [&]() {
     const double wgt = S.dt * P.iout_stats;
     std::vector<double> m[3] = {S.mean_profile(0), S.mean_profile(1), S.mean_profile(2)};
@@ -324,6 +381,7 @@ int main(int argc, char** argv) {
     char name[64];
     std::snprintf(name, sizeof(name), "/restart_t%011.4f.bin", S.time);
     write_restart(S, P.samples_dir + name);
+    write_stats_state(P.samples_dir + name);
     if (root) std::printf("sample    %s%s (t = %.6f, step %ld)\n", P.samples_dir.c_str(), name, S.time, S.step);
   };
   g_comm.barrier();
@@ -351,6 +409,7 @@ int main(int argc, char** argv) {
     if (P.iout_restart > 0 && S.step % P.iout_restart == 0) {
       g_timer.tic(tm_io);
       write_restart(S, P.data_dir + "/restart.bin");
+      write_stats_state(P.data_dir + "/restart.bin");
       g_timer.toc(tm_io);
     }
     if (sample_due()) {
@@ -376,6 +435,7 @@ int main(int argc, char** argv) {
   g_timer.toc(tm_stats);
   g_timer.tic(tm_io);
   write_restart(S, P.data_dir + "/restart.bin");
+  write_stats_state(P.data_dir + "/restart.bin");
   g_timer.toc(tm_io);
   if (root) {
     std::fclose(lg);
