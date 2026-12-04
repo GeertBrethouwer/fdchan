@@ -99,6 +99,7 @@ The input is a text file with `key = value` lines (`!` or `#` start a comment); 
 | `data_dir` | data | output directory |
 | `iout_samples`, `tout_samples`, `tsamples_start`, `samples_dir` | 0, 0, 0, data_dir/samples | numbered restart files (time samples, e.g. for spectra with `rsspec` of the [converter_and_spectra](https://github.com/GeertBrethouwer/converter_and_spectra) repository): `restart_t<time>.bin` every `iout_samples` steps and/or every `tout_samples` time units from `tsamples_start` on (0: off). Named by the time because the step count starts at 0 in every run; `tout_samples` gives evenly spaced samples across restarts (see Output) |
 | `iout_log`, `iout_stats`, `iout_save_stats`, `iout_restart`, `tstats_start` | 100, 0, 0, 0, 0 | output intervals in steps |
+| `stats_restart` | true | `init_type = restart`: continue the time averages of `<restart_file>.stats` (written with every restart file, as HiCHAN), so that `stats.dat` covers the whole chain of runs; false (or `reset_time`, or no `.stats` file): new averages |
 | `mode_log_kx`, `mode_log_kz` | −1, 0 | Fourier mode (kx index ≥ 0, kz index of either sign) whose energy is logged as `E_mode` (as HiCHAN; kx < 0: none) |
 | `timing`, `timing_sync` | false, true | timers as in HiCHAN: `timing_report.txt` and `timing_steps.dat` (see Output). `timing_sync` makes every timer wait for the GPU (exact attribution of the time to the parts) |
 | `comm_backend` | nccl (NCCL=1 builds), else mpi | `nccl` or `mpi` for the halo exchanges and all-to-alls; `mpi` needs a CUDA-aware MPI |
@@ -141,7 +142,8 @@ so the same tools read both.
   the means, the moments ⟨f′g′⟩ (Parseval in x, averages over z), and the pressure of the last RK stage. As in
   HiCHAN the mean (kx = kz = 0) mode of the pressure is not computed, so P is 0 and pp is the variance of its
   fluctuations; with `nl_form = rotational` it is the total pressure p + |u|²/2. Then per scalar n
-  `S<n> s<n>s<n> us<n> vs<n> ws<n>` (mean, variance, fluxes). Format `es16.7e3`, three header lines.
+  `S<n> s<n>s<n> us<n> vs<n> ws<n>` (mean, variance, fluxes). Format `es16.7e3`, three header lines. After a
+  restart the averages continue those of the previous runs (`restart.bin.stats`, `stats_restart`), as in HiCHAN.
 * `samples/restart_t<time>.bin` (with `iout_samples` or `tout_samples`): restart files kept as time samples, in the
   format of `restart.bin`, e.g. `restart_t000123.4560.bin` (the names sort in time). With `tout_samples` a sample is
   written at the first step at or after each multiple tsamples_start + k·tout_samples; a restarted run continues
@@ -152,6 +154,10 @@ so the same tools read both.
 * `restart.bin`: the spectral fields (kx, z, y) of u, v, w and the scalars, and the time; written at the end and
   every `iout_restart` steps. A file with fewer scalars (e.g. from a run without scalars) can be read: the missing
   scalars are initialised as given by `sinit`.
+* `restart.bin.stats` (and `samples/restart_t<time>.bin.stats`): the running sums of the statistics, written
+  with every restart file (a few hundred kB). A run started from `restart_file` reads `<restart_file>.stats` and
+  continues the same time average (`stats_restart`), so `stats.dat` and its header (`averaging time`, `samples`)
+  cover the whole chain of jobs since `tstats_start`. Copy it along when a restart file is copied or renamed.
 * With `timing = 1` (as HiCHAN's `timing = .true.`):
   * `timing_report.txt` (also printed at the end of the run): the wall-clock time spent in each part of the
     time loop: RK steps, nonlinear terms, time-step limit, right-hand side, pressure (split into its
