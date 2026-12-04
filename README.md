@@ -124,8 +124,9 @@ Scalars (HiCHAN's `&scalars` and `&buoyancy` items; lists are comma or space sep
 
 ## Tools
 
-`python3 tools/plus_units.py data/stats.dat RE [data/log.dat t_start]`: u_τ, Re_τ, centreline U⁺ and
-the peaks of the rms and shear-stress profiles in wall units.
+`python3 tools/plus_units.py data/stats.dat [RE] [data/log.dat t_start]`: u_τ, Re_τ, centreline U⁺ and
+the peaks of the rms and shear-stress profiles in wall units (FDCHAN or HiCHAN `stats.dat`). RE is `re` of the run;
+without it, it is read from the run's input file (`input.txt` or `*.nml` next to `stats.dat` or one directory up).
 
 ## Output
 
