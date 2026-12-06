@@ -12,7 +12,7 @@
 #
 # Build once (login node):
 #   module load GPU/buildenv-nvhpc/25.9-cu13.0
-#   cd $HOME/fdchan && make GPU=cuda ARCH=sm_90 MPI=1 NCCL=1 MPICXX=mpicxx EXE=build/fdchan_gpu_mpi
+#   cd $HOME/fdchan && make GPU=cuda ARCH=sm_90 MPI=1 NCCL=1 MPICXX=mpicxx   (-> build/fdchan_gpu_mpi)
 #   rm -f build/test_scalars && make GPU=cuda ARCH=sm_90 MPI=1 NCCL=1 MPICXX=mpicxx build/test_scalars
 # Submit from an empty directory:  sbatch $HOME/fdchan/examples/arrhenius_scalars_test.sh
 #

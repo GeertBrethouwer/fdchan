@@ -15,11 +15,11 @@ cd fdchan
 module load GPU/buildenv-nvhpc/25.9-cu13.0
 ```
 
-Build four executables. `EXE=` gives each its own name; without it every build writes `build/fdchan`.
+Build four executables. Each build gets its own name (`build/fdchan[_gpu][_sp][_mpi]`); `EXE=` gives another one.
 
 ```bash
-make GPU=cuda ARCH=sm_90 EXE=build/fdchan_gpu                                        # 1 GPU
-make GPU=cuda ARCH=sm_90 MPI=1 NCCL=1 MPICXX=mpicxx EXE=build/fdchan_gpu_mpi         # several GPUs
+make GPU=cuda ARCH=sm_90                                                             # 1 GPU: build/fdchan_gpu
+make GPU=cuda ARCH=sm_90 MPI=1 NCCL=1 MPICXX=mpicxx                                  # several GPUs: build/fdchan_gpu_mpi
 make GPU=cuda ARCH=sm_90 DEFS=-DFD_DEBUG_SYNC EXE=build/fdchan_gpu_dbg               # error check after every kernel
 make CXX=g++ EXE=build/fdchan_cpu                                                    # CPU reference (Grace)
 ```

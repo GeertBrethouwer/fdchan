@@ -9,7 +9,7 @@
 #
 # Build once (login node):
 #   module load GPU/buildenv-nvhpc/25.9-cu13.0
-#   cd $HOME/fdchan && make GPU=cuda ARCH=sm_90 MPI=1 NCCL=1 MPICXX=mpicxx EXE=build/fdchan_gpu_mpi
+#   cd $HOME/fdchan && make GPU=cuda ARCH=sm_90 MPI=1 NCCL=1 MPICXX=mpicxx   (-> build/fdchan_gpu_mpi)
 #   make GPU=cuda ARCH=sm_90 MPI=1 NCCL=1 MPICXX=mpicxx build/test_zcompact
 # Submit from an empty directory:  sbatch $HOME/fdchan/examples/arrhenius_zcompact_test.sh
 #
