@@ -20,7 +20,8 @@
 # Usage (from any directory):
 #   sbatch -A <your-account> --export=ALL,RUN=/scratch/geert/fdchan_run $HOME/fdchan/examples/arrhenius_overlap_test.sh
 # Settings: RUN; INPUT (default input.txt in RUN); RESTART (default data/restart.bin, relative to RUN); NSTEP (default
-# 200 steps per run); CHUNKS (default 4, for C and D). Use the node count of the production run (-N; here 2 nodes).
+# 200 steps per run); CHUNKS (default 4, for C and D); EXE (default $FD/build/fdchan_gpu_mpi; single precision:
+# EXE=$HOME/fdchan_sp/build/fdchan_gpu_sp_mpi). Use the node count of the production run (-N; here 2 nodes).
 #
 #SBATCH -J fd_overlap_test
 #SBATCH -N 2

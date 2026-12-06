@@ -1,4 +1,6 @@
 # make                CPU build (testing), build/fdchan
+# The executable is named after the build (unless EXE= is given): build/fdchan[_gpu][_sp][_mpi], i.e.
+#   CPU: fdchan, fdchan_mpi, fdchan_sp, fdchan_sp_mpi    GPU: fdchan_gpu, fdchan_gpu_mpi, fdchan_gpu_sp, fdchan_gpu_sp_mpi
 # make GPU=cuda       NVIDIA (nvcc + cuFFT), set ARCH (default sm_90 for GH200/H100)
 # make GPU=hip        AMD (hipcc + hipFFT), set ARCH (default gfx90a for MI250X)
 # make SINGLE=1       single precision
@@ -73,7 +75,7 @@ endif
 CXXFLAGS = -O3 -std=c++17 -march=native -Wall -Wextra -Wno-unused-parameter
 LIBS = -lpthread
 endif
-EXE = build/fdchan$(if $(filter 1,$(MPI)),_mpi,)
+EXE = build/fdchan$(if $(GPU),_gpu,)$(if $(filter 1,$(SINGLE)),_sp,)$(if $(filter 1,$(MPI)),_mpi,)
 
 # rebuild when the compiler or the options change (e.g. NCCL=1 added for an existing EXE), not only the sources
 FLAGS_STAMP = build/.flags.$(notdir $(EXE))

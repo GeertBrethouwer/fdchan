@@ -45,17 +45,21 @@ wall-normal viscous term (velocity), 3D field output and a second split in y (fo
 ## Building
 
 ```bash
-make                       # CPU (std::thread pool), build/fdchan
-make GPU=cuda ARCH=sm_90   # NVIDIA GH200/H100: nvcc + cuFFT
-make GPU=hip ARCH=gfx90a   # AMD MI250X: hipcc + hipFFT
-make SINGLE=1 ...          # single precision
-make MPI=1 ...             # several ranks: build/fdchan_mpi (MPICXX, default ~/opt/openmpi/bin/mpicxx)
-make GPU=cuda MPI=1 NCCL=1 # halo exchanges and all-to-alls with NCCL (recommended for several GPUs)
+make                       # CPU (std::thread pool): build/fdchan
+make GPU=cuda ARCH=sm_90   # NVIDIA GH200/H100, nvcc + cuFFT: build/fdchan_gpu
+make GPU=hip ARCH=gfx90a   # AMD MI250X, hipcc + hipFFT: build/fdchan_gpu
+make SINGLE=1 ...          # single precision: _sp in the name, e.g. build/fdchan_gpu_sp
+make MPI=1 ...             # several ranks: _mpi in the name (MPICXX, default ~/opt/openmpi/bin/mpicxx)
+make GPU=cuda MPI=1 NCCL=1 # halo exchanges and all-to-alls with NCCL (recommended for several GPUs): build/fdchan_gpu_mpi
 make test                  # operator and pressure-solver tests
 ```
 
+The executable is named after the build, `build/fdchan[_gpu][_sp][_mpi]`, so that builds with different options
+do not overwrite each other: e.g. `build/fdchan_gpu_mpi` (GPUs, MPI, double precision) and `build/fdchan_gpu_sp_mpi`
+(the same in single precision). `EXE=build/<name>` gives any other name.
+
 On NSC Arrhenius, `module load GPU/buildenv-nvhpc/25.9-cu13.0` provides nvcc, cuFFT and a CUDA-aware MPI:
-`make GPU=cuda MPI=1 NCCL=1 MPICXX=mpicxx`. NCCL is taken from the HPC SDK next to nvcc (`tools/find_nccl.sh`; set
+`make GPU=cuda MPI=1 NCCL=1 MPICXX=mpicxx` (giving `build/fdchan_gpu_mpi`, as used in `examples/arrhenius_*.sh`). NCCL is taken from the HPC SDK next to nvcc (`tools/find_nccl.sh`; set
 `NCCL_HOME` to override). On one node Open MPI's device-pointer path through shared memory reached only 1–2 GB/s
 per GPU there, about 50× slower than NVLink; NCCL avoids it. The MPI compile and link flags are taken from `mpicxx --showme:compile/link`
 (Open MPI / HPC-X); for another MPI set `MPI_CFLAGS` and `MPI_LFLAGS`. Device pointers are passed to MPI, so the MPI
@@ -66,9 +70,13 @@ for the `MPI_IN_PLACE` link flag (FDCHAN itself is not affected).
 ## Running
 
 ```bash
-build/fdchan input.txt                         # one GPU / one CPU node
-mpirun -n 8 build/fdchan_mpi input.txt         # 8 ranks (GPUs), z-slabs
+build/fdchan_gpu input.txt                     # one GPU (CPU build: build/fdchan)
+mpirun -n 8 build/fdchan_gpu_mpi input.txt     # 8 ranks (GPUs), z-slabs (CPU build: build/fdchan_mpi)
 ```
+
+The MPI build also runs on one GPU (`srun -n 1` / `mpirun -n 1`): with one rank the halo exchanges and all-to-alls
+are local copies, as in the build without MPI, and the results are the same. One executable (`build/fdchan_gpu_mpi`)
+is therefore enough for runs on 1 GPU and on several; the build without MPI is only needed where there is no MPI.
 
 With MPI each rank picks GPU (node-local rank) mod (GPUs per node). The z-slabs need at least p/2 = 3 planes per
 rank (6th order); for efficiency use at least ~16 (nz/P ≥ 16). `nx/2` x-modes are distributed over the ranks for

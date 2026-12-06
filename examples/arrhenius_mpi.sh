@@ -3,7 +3,9 @@
 # FDCHAN on several Arrhenius GH200 GPUs: one MPI rank per GPU (4 per node), z-slabs.
 # Account, partition and module names are placeholders: check them with `sinfo` and `module avail buildenv`.
 # Build:  module load GPU/buildenv-nvhpc/25.9-cu13.0
-#         make GPU=cuda ARCH=sm_90 MPI=1 NCCL=1 MPICXX=mpicxx EXE=build/fdchan_gpu_mpi
+#         make GPU=cuda ARCH=sm_90 MPI=1 NCCL=1 MPICXX=mpicxx            (-> build/fdchan_gpu_mpi)
+#         single precision: add SINGLE=1 (-> build/fdchan_gpu_sp_mpi) and submit with
+#         --export=ALL,EXE=$HOME/fdchan_sp/build/fdchan_gpu_sp_mpi
 # With NCCL=1 the halo exchanges and all-to-alls go through NCCL (NVLink inside a node); MPI still starts the
 # ranks and does the reductions and restart files. comm_backend = mpi in input.txt switches back to MPI.
 #
@@ -55,4 +57,7 @@ echo "set in every task: ${NCCL_TASK_ENV:-(nothing)}"
 cd $SLURM_SUBMIT_DIR
 # each rank selects GPU (node-local rank) mod 4 itself; nz/(number of ranks) should be >= 16
 # (to check what the tasks see: srun -n 1 env $NCCL_TASK_ENV bash -c 'env | grep ^NCCL_NET')
-srun --mpi=pmix env $NCCL_TASK_ENV $HOME/fdchan/build/fdchan_gpu_mpi input.txt
+EXE=${EXE:-$HOME/fdchan/build/fdchan_gpu_mpi}
+[ -x $EXE ] || { echo "$EXE not found: build it (see the top of this script)"; exit 1; }
+echo "executable: $EXE"
+srun --mpi=pmix env $NCCL_TASK_ENV $EXE input.txt
