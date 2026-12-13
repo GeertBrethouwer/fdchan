@@ -35,6 +35,9 @@ struct Params {
   bool fixed_dt = false;
   double dt = 1e-4, dt_max = 0.05, dt_growth = 1.1;
   double cfl = 1.2, cfl_visc = 2.0;
+  // theta of the viscous term in x and y (0: explicit; > 0: theta-method with the implicit y-solve and an
+  // incremental pressure correction, as the scalars; z always explicit)
+  double visc_theta = 0;
   int rk_stages = 3;  // low-storage RK3: 3 stages (Wray) or 4 stages (SIMSON user guide, Table 5.1)
   // initial condition
   std::string init_type = "laminar";  // laminar | noise | zero | zero_noise | mode | restart
@@ -140,7 +143,7 @@ struct Params {
     D("grid_alpha", grid_alpha); I("fd_order", fd_order); S("y_scheme", y_scheme); S("y_closure", y_closure); S("nl_form", nl_form); I("fd_order_z", fd_order_z); S("z_scheme", z_scheme); B("dealias", dealias);
     D("re", re); S("forcing", forcing); D("ubulk", ubulk); D("dpdx", dpdx);
     L("nstep", nstep); D("tmax", tmax); D("wall_time_max", wall_time_max); B("fixed_dt", fixed_dt);
-    D("dt", dt); D("dt_max", dt_max); D("dt_growth", dt_growth); D("cfl", cfl); D("cfl_visc", cfl_visc); I("rk_stages", rk_stages);
+    D("dt", dt); D("dt_max", dt_max); D("dt_growth", dt_growth); D("cfl", cfl); D("cfl_visc", cfl_visc); D("visc_theta", visc_theta); I("rk_stages", rk_stages);
     S("init_type", init_type); D("init_amp", init_amp); I("init_seed", init_seed); I("mode_kx", mode_kx);
     I("mode_kz", mode_kz); S("restart_file", restart_file); S("mode_file", mode_file); B("reset_time", reset_time);
     S("data_dir", data_dir); I("iout_log", iout_log); I("iout_stats", iout_stats);
@@ -163,6 +166,7 @@ struct Params {
     if (fd_order_z == 0) fd_order_z = fd_order;
     if (comm_backend != "" && comm_backend != "nccl" && comm_backend != "mpi") fatal("comm_backend must be nccl or mpi");
     if (p_chunks < 1) fatal("p_chunks must be >= 1");
+    if (visc_theta < 0 || visc_theta > 1) fatal("0 <= visc_theta <= 1 required");
     if (fd_order_z % 2 || fd_order_z < 2 || fd_order_z > 8) fatal("fd_order_z must be 2, 4, 6 or 8");
     if (z_scheme != "explicit" && z_scheme != "compact") fatal("z_scheme must be explicit or compact");
     if (z_scheme == "compact" && fd_order_z < 4) fatal("compact z_scheme: fd_order_z must be 4, 6 or 8");
@@ -186,6 +190,9 @@ struct Params {
     std::printf("physics   re = %g, forcing = %s, ubulk = %g, dpdx = %g\n", re, forcing.c_str(), ubulk, dpdx);
     std::printf("time      nstep = %ld, tmax = %g, fixed_dt = %d, dt = %g, cfl = %g, cfl_visc = %g, rk_stages = %d\n",
                 nstep, tmax, int(fixed_dt), dt, cfl, cfl_visc, rk_stages);
+    if (visc_theta > 0)
+      std::printf("          viscous terms in x and y implicit (theta = %.2f, incremental pressure correction), in z explicit\n",
+                  visc_theta);
     std::printf("init      %s, amp = %g\n", init_type.c_str(), init_amp);
     if ((init_type == "zero" || init_type == "zero_noise") && forcing == "cfr")
       std::printf("          note: no flow at t = 0, but forcing = cfr imposes U_b = %g from the first step on "

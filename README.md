@@ -19,8 +19,10 @@ and z) with
   does only the substitutions); no influence matrix (see [DESIGN.md](DESIGN.md));
 * **nonlinear terms:** rotational form u × ω (9 x-transforms per stage) or advective form (15);
 * **time:** low-storage RK3 (γ = 8/15, 5/12, 3/4; ζ = 0, −17/60, −5/12), or the 4-stage RK3 of SIMSON
-  (`rk_stages = 4`: γ = 8/17, 17/60, 5/12, 3/4; ζ = 0, −15/68, −17/60, −5/12), explicit viscous terms, adaptive Δt
-  from the advective and viscous limits;
+  (`rk_stages = 4`: γ = 8/17, 17/60, 5/12, 3/4; ζ = 0, −15/68, −17/60, −5/12), adaptive Δt from the advective and
+  viscous limits. Viscous terms explicit, or (`visc_theta` > 0) in x and y with the θ-method: the implicit y-solve of
+  the scalars for u, v and w on every (kx, z) line, with an incremental pressure correction and the rotational
+  pressure update (Brown, Cortez & Minion 2001), so the pressure solve is unchanged; the viscous term in z explicit;
 * **forcing:** constant flow rate (`cfr`, exact correction of the mean flow every stage) or constant pressure
   gradient (`cpg`);
 * **scalars** (`nscal` ≤ 8, as HiCHAN): passive or active (Boussinesq buoyancy −Ri s ĝ) scalars with Dirichlet or
@@ -39,8 +41,7 @@ the solver stream; MPI still starts the ranks and does the reductions and restar
 writes its own part of the file, independent MPI-IO: no restart data goes over the network between the ranks).
 
 **Status:** the CUDA and HIP builds have not been compiled yet (no GPU compiler was available where the code was
-written; [Test.md](Test.md) describes the tests on Arrhenius); the CPU build runs exactly the same kernel code and is tested, with 1–4 MPI ranks. An implicit
-wall-normal viscous term (velocity), 3D field output and a second split in y (for several hundred GPUs) are not written yet.
+written; [Test.md](Test.md) describes the tests on Arrhenius); the CPU build runs exactly the same kernel code and is tested, with 1–4 MPI ranks. 3D field output and a second split in y (for several hundred GPUs) are not written yet.
 
 ## Building
 
@@ -101,6 +102,7 @@ The input is a text file with `key = value` lines (`!` or `#` start a comment); 
 | `nstep`, `tmax`, `wall_time_max` | 1000, ∞, ∞ | stop criteria (steps of this run, simulation time, seconds) |
 | `fixed_dt`, `dt`, `dt_max`, `dt_growth` | false, 1e-4, 0.05, 1.1 | fixed or adaptive time step |
 | `cfl`, `cfl_visc` | 1.2, 2.0 | RK3 limits (< √3 advective, < 2.51 diffusive) |
+| `visc_theta` | 0 | θ of the viscous term in x and y: 0 explicit; 0.5 Crank–Nicolson (recommended), 1 implicit Euler (first order). With θ ≥ 0.5 the viscous limit of Δt keeps only the explicit z-part (ν λ_z), so near-wall refinement in y (high Schmidt or Prandtl numbers, low Re) no longer limits Δt; `cfl_visc` then limits only z (and x, y for θ < 0.5). Costs one banded y-solve per velocity component, ∇p and a pressure update per stage, and one field (p); the pressure statistics (`P`, `pp`) are then those of p itself |
 | `rk_stages` | 3 | 3: Wray's low-storage RK3; 4: the 4-stage third-order RK3 of the SIMSON user guide (Table 5.1): limits √8 = 2.83 (`cfl`) and 2.79 (`cfl_visc`) at 4/3 of the cost per step, and a much smaller error at the same Δt (turbulent case: 35–500×) |
 | `init_type` | laminar | `laminar`, `noise` (random large-scale modes, amplitude `init_amp`, `init_seed`), `zero` (fluid at rest), `zero_noise` (fluid at rest plus the disturbance of `noise`, rms `init_amp`), `mode` (a wave with kx index `mode_kx`, kz index `mode_kz`), `restart`. With `zero`/`zero_noise` and `forcing = cfr` the flow rate is imposed from the first step on (an impulsive start); for flow driven only by buoyancy use `forcing = cpg` with `dpdx = 0` |
 | `restart_file`, `reset_time` | restart.bin, false | for `init_type = restart` |
@@ -200,6 +202,7 @@ so the same tools read both.
 | test | result |
 |---|---|
 | compact z (`make test`, `tests/test_zcompact.cpp`; with MPI on several ranks) | D1z, D2z of order 4, 6, 8 against the exact answer of the periodic scheme: round-off on 1–4 ranks, also uneven slabs and single precision; against the true derivative: orders 4.0, 6.0, 8.0 |
+| `visc_theta` (implicit viscous terms) | `visc_theta = 0` bit-identical to the explicit code (without FMA contraction; 1–2 ranks, compact z, scalars, `overlap_scalars`, `p_chunks`). Laminar flow (Re = 100, ny = 65) at 30 × the explicit viscous Δt: θ = 0 diverges, θ = 0.5 and 1 keep the exact parabola (Re_τ = 17.32, cfr and cpg). TS wave (examples/ts_wave): θ = 0.5 as accurate as explicit (ω_i error 3.4e-7) and stable up to Δt = 0.2 (2.7 × the explicit limit, error 1.5e-7; explicit diverges at 0.1); θ = 1 first order (7.6e-6). Turbulent channel 32 × 65 × 48 with a scalar: 1, 2, 3 ranks and the overlap options agree to 7e-15; time convergence of the fields ratio 7–7.5 per halving of Δt (explicit 8) |
 | compact z, full solver | turbulent channel 32 × 65 × 96 (100): divergence ≤ 8e-15, 1 and 2 ranks agree to all printed digits; explicit z unchanged (bit-identical on 1, 2, 3, 5 ranks) |
 | operators (`make test`) | explicit D1, D2 converge at orders 2–8 on a tanh grid; compact schemes at the order of their wall rows in the max norm |
 | pressure solver | banded LU with pivoting vs dense LU, ny = 33–385, k = 0.1–1e4, all schemes: 1e-12 or better, D1 φ to round-off; factorised once + substitutions: identical to factorising in every solve (to round-off where the compiler fuses multiply-adds differently) |
