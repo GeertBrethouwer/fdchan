@@ -166,6 +166,10 @@ struct RhsPoint {
   int nb = 0;              // Boussinesq buoyancy: - Ri_n g_c s_n of the scalars (bco = -Ri_n g_c)
   const cplx* bs[NSMAX];
   real bco[NSMAX];
+  // visc_theta > 0: H has only the z part of the viscous term; the x and y parts go into r with the weight
+  // ce = (1 - theta) beta dt nu (the theta part is the implicit solve)
+  bool imp = false;
+  real ce = 0;
   HD void operator()(idx n, idx o, int i, int k, int j, cplx d2y) const {
     if (j == 0 || j == ny - 1) {
       r[o] = cplx(0, 0);
@@ -173,6 +177,19 @@ struct RhsPoint {
       return;
     }
     const cplx fc = f[n];
+    if (imp) {
+      const cplx lxy = (-kx[i] * kx[i]) * fc + d2y;
+      cplx lz(0, 0);
+      if (d2z.valid()) lz = d2z.at(j, k, i);
+      else
+        for (int l = -z.h; l <= z.h; ++l) lz += z.a2[l + z.h] * zv(f, hf, nkx, i, k + l, j, nz, z.h, ny, nkx);
+      cplx hh = sc * r[o] + nuu * lz;
+      if (i == 0) hh.re += force;
+      for (int q = 0; q < nb; ++q) hh += bco[q] * bs[q][n];
+      r[o] = fc + dtg * hh + dtz * h[n] + ce * lxy;
+      h[n] = hh;
+      return;
+    }
     cplx lap = (-kx[i] * kx[i]) * fc + d2y;
     if (d2z.valid()) lap += d2z.at(j, k, i);
     else
@@ -245,6 +262,14 @@ class Solver {
   // banded LU (U rows, multipliers), the 4 homogeneous solutions and the inverse influence matrix
   int skl = 0, sku = 0, snb = 0, nc1 = 0, ncn = 0;
   DArray<real> d_a2b, d_b2b, d_c1, d_cn, d_sU, d_sL, d_sX, d_sE;
+  // visc_theta > 0: the velocity's implicit y-solve has its own factor arrays (the scalars may run at the same time
+  // on their own stream) and the pressure p of the incremental pressure correction
+  bool vimp = false;
+  DArray<real> d_vU, d_vL, d_vX, d_vE;
+  DArray<cplx> pr;
+  struct YSolve { real *U, *L, *X, *E; };
+  YSolve ys_scal() { return YSolve{d_sU.p, d_sL.p, d_sX.p, d_sE.p}; }
+  YSolve ys_vel() { return YSolve{d_vU.p, d_vL.p, d_vX.p, d_vE.p}; }
   // device arrays
   struct YDev {  // a y derivative on the device
     const int* s;
@@ -337,7 +362,15 @@ class Solver {
       for (int n = 0; n < nsc; ++n) { Sf[n].alloc(nsp); NSf[n].alloc(nsp); NSo[n].alloc(nsp); kap[n] = nu / P.pr[n]; }
       const double gn = std::sqrt(P.gravity[0] * P.gravity[0] + P.gravity[1] * P.gravity[1] + P.gravity[2] * P.gravity[2]);
       for (int c = 0; c < 3; ++c) gvec[c] = P.gravity[c] / gn;
-      setup_scalar_solve();
+    }
+    vimp = P.visc_theta > 0;
+    if (nsc > 0 || vimp) setup_scalar_solve();
+    if (vimp) {
+      d_vU.alloc(idx(nkx) * ny * (sku + 1));
+      d_vL.alloc(idx(nkx) * ny * std::max(skl, 1));
+      d_vX.alloc(idx(nkx) * 4 * ny);
+      d_vE.alloc(idx(nkx) * 16);
+      pr.alloc(nsp);
     }
     setup_transpose();
     d_su.alloc(idx(2 * K + 1) * 2 * ny * ncols);
@@ -932,7 +965,7 @@ class Solver {
     const double mb = double(sizeof(real)) / 1048576.0;
     int npb = 0;
     for (const auto& b : Pb) npb += (b.n > 0);
-    const double tot = (double(npb) * npad + 2.0 * (11 + (zcomp ? 2 : 0) + 3 * nsc) * nsp + (3.0 * K + 1.0 + NRHS) * 2 * ny * ncols) * mb +
+    const double tot = (double(npb) * npad + 2.0 * (11 + (zcomp ? 2 : 0) + 3 * nsc + (vimp ? 1 : 0)) * nsp + (3.0 * K + 1.0 + NRHS) * 2 * ny * ncols) * mb +
                        2.0 * ny * ncols / 1048576.0;
     if (nsc > 0)
       std::printf("scalars   %d, %s form; implicit y-systems: band %d+%d, Neumann rows of D1 with %d/%d entries\n", nsc,
@@ -999,18 +1032,21 @@ class Solver {
     }
     d_c1.alloc(ny); d_c1.upload(tor(c1));
     d_cn.alloc(ny); d_cn.upload(tor(cn));
-    d_sU.alloc(idx(nkx) * ny * (sku + 1));
-    d_sL.alloc(idx(nkx) * ny * std::max(skl, 1));
-    d_sX.alloc(idx(nkx) * 4 * ny);
-    d_sE.alloc(idx(nkx) * 16);
+    if (nsc > 0) {
+      d_sU.alloc(idx(nkx) * ny * (sku + 1));
+      d_sL.alloc(idx(nkx) * ny * std::max(skl, 1));
+      d_sX.alloc(idx(nkx) * 4 * ny);
+      d_sE.alloc(idx(nkx) * 16);
+    }
   }
 
   // per kx: LU of H = (1 + c kx^2) A2 - c B2 (wall rows identity), the homogeneous solutions X_m (m = 0: tau_1,
   // 1: tau_N, 2: s(-1) = 1, 3: s(+1) = 1) and the inverse of the influence matrix (2x2 Dirichlet, else 4x4)
-  void scalar_factor(double c, bool isnb, bool isnt) {
+  void scalar_factor(double c, bool isnb, bool isnt) { y_factor(c, isnb, isnt, ys_scal()); }
+  void y_factor(double c, bool isnb, bool isnt, YSolve ysa) {
     const int ny_ = ny, nkx_ = nkx, kl = skl, ku = sku, nb = snb, nc1_ = nc1, ncn_ = ncn;
     const real *a2b = d_a2b.p, *b2b = d_b2b.p, *kxv = d_kx.p, *c1 = d_c1.p, *cn = d_cn.p;
-    real *U = d_sU.p, *Lm = d_sL.p, *X = d_sX.p, *E = d_sE.p;
+    real *U = ysa.U, *Lm = ysa.L, *X = ysa.X, *E = ysa.E;
     const real cr = real(c);
     const bool isd = !(isnb || isnt);
     pfor_lines(nkx_, [=] HD(idx ii) {
@@ -1100,15 +1136,19 @@ class Solver {
   // the implicit solve of every (kx, z) line of f: on input r, on output s; gb, gt the wall values (Dirichlet) or wall
   // gradients (Neumann) of the x-mean
   void scalar_lines(cplx* f, double c, bool isnb, bool isnt, double gb_, double gt_) {
+    y_lines(f, nkx, c, isnb, isnt, gb_, gt_, ys_scal());
+  }
+  // f with line length L (nkx: spectral arrays; lp: the padded arrays of r)
+  void y_lines(cplx* f, idx L, double c, bool isnb, bool isnt, double gb_, double gt_, YSolve ysa, idx nlines = -1) {
     const int ny_ = ny, nkx_ = nkx, nz_ = nz, kl = skl, ku = sku, nb = snb, nc1_ = nc1, ncn_ = ncn;
     const real *a2b = d_a2b.p, *b2b = d_b2b.p, *kxv = d_kx.p, *c1 = d_c1.p, *cn = d_cn.p;
-    const real *U = d_sU.p, *Lm = d_sL.p, *X = d_sX.p, *E = d_sE.p;
+    const real *U = ysa.U, *Lm = ysa.L, *X = ysa.X, *E = ysa.E;
     const real cr = real(c), gb = real(gb_), gt = real(gt_);
     const bool isd = !(isnb || isnt);
-    const idx st = idx(nz_) * nkx_;
-    pfor_lines(idx(nz_) * nkx_, [=] HD(idx ln) {
+    const idx st = idx(nz_) * L;
+    pfor_lines(nlines < 0 ? idx(nz_) * nkx_ : nlines, [=] HD(idx ln) {
       const int i = int(ln % nkx_);
-      cplx* F = f + ln;  // F[j * st]
+      cplx* F = f + (ln / nkx_) * L + i;  // F[j * st]
       const real ca = real(1) + cr * kxv[i] * kxv[i], cb = -cr;
       auto hrow = [&](int r, int o) { return ca * a2b[r * nb + o + kl] + cb * b2b[r * nb + o + kl]; };
       auto Ui = [&](int r, int q) { return U[(idx(r) * (ku + 1) + q) * nkx_ + i]; };
@@ -1341,6 +1381,11 @@ class Solver {
       g_timer.tic(tm_rhs);
       rhs(gam[s] * dt, zet[s] * dt);
       g_timer.toc(tm_rhs);
+      if (vimp) {
+        g_timer.tic(tm_vsolve);
+        implicit_velocity((gam[s] + zet[s]) * dt);
+        g_timer.toc(tm_vsolve);
+      }
       if (ovs) {
         // the scalar terms and update on their own stream, at the same time as the pressure step: they need the
         // physical velocities of nonlinear() (P0..P2, untouched until the next stage) and the scalars that rhs()
@@ -1357,9 +1402,14 @@ class Solver {
       g_timer.tic(tm_p);
       project();
       g_timer.toc(tm_p);
+      if (vimp) {
+        g_timer.tic(tm_vsolve);
+        pressure_update((gam[s] + zet[s]) * dt);
+        g_timer.toc(tm_vsolve);
+      }
       if (P.forcing == "cfr") {
         g_timer.tic(tm_cfr);
-        cfr_correct();
+        cfr_correct((gam[s] + zet[s]) * dt);
         g_timer.toc(tm_cfr);
       }
       if (!ovs) scalar_update(gam[s] * dt, zet[s] * dt);
@@ -1367,6 +1417,12 @@ class Solver {
     }
     // u = r - grad phi with r = u + dt (gam H + zet H_old): phi = (gam + zet) dt p for the last stage
     pscale = 1.0 / ((gam[ns - 1] + zet[ns - 1]) * dt);
+    if (vimp) {  // the pressure is p itself (for the statistics: P = pscale * T1)
+      const cplx* p = pr.p;
+      cplx* t1 = T1.p;
+      pfor(nsp, [=] HD(idx n) { t1[n] = p[n]; });
+      pscale = 1.0;
+    }
     if (P.forcing == "cfr") dpdx_step = dpdx_acc / dt;
     else dpdx_step = P.dpdx;
     time += dt;
@@ -1567,6 +1623,7 @@ class Solver {
     // scalars: the theta-method in x, y is unconditionally stable for theta >= 1/2, the explicit part has the
     // diffusivity (1 - 2 theta) kappa; the z-diffusion is always explicit
     double dm = nu * (kxm2 * kxm2 + lam2z + lam2y);
+    if (vimp) dm = nu * (std::max(0.0, 1 - 2 * P.visc_theta) * (kxm2 * kxm2 + lam2y) + lam2z);
     for (int n = 0; n < nsc; ++n)
       dm = std::max(dm, kap[n] * (std::max(0.0, 1 - 2 * P.scal_theta[n]) * (kxm2 * kxm2 + lam2y) + lam2z));
     const double dtv = P.cfl_visc / dm;
@@ -1608,6 +1665,8 @@ class Solver {
       pt.f = f; pt.hf = hf; pt.h = h; pt.r = r; pt.kx = kx; pt.z = z;
       pt.nkx = nkx_; pt.nz = nz_; pt.ny = ny_;
       pt.sc = sc; pt.nuu = nuu; pt.dtg = dtg; pt.dtz = dtz; pt.force = force;
+      pt.imp = vimp;
+      pt.ce = real((1 - P.visc_theta) * (dtg_ + dtz_) * nu);
       for (int q = 0; q < nsc; ++q)
         if (P.ri[q] != 0 && gvec[c] != 0) { pt.bs[pt.nb] = Sf[q].p; pt.bco[pt.nb] = real(-P.ri[q] * gvec[c]); ++pt.nb; }
       if (zcomp) {  // compact z: D2z f first
@@ -1634,6 +1693,64 @@ class Solver {
         });
       }
     }
+  }
+
+  // visc_theta > 0, before the projection: r -= beta dt grad p (the pressure of the previous stage: incremental
+  // pressure correction), then the theta-method y-solve of every (kx, z) line of r_x, r_y, r_z,
+  //   (1 + c kx^2) u* - c D2y u* = r,  u* = 0 at the walls,  c = theta beta dt nu
+  // (the scalar solve with its own factor arrays). The projection then gives u = u* - grad delta.
+  void implicit_velocity(double dtb_) {
+    const int nkx_ = nkx, lp_ = lp, nz_ = nz, ny_ = ny;
+    cplx* R0 = reinterpret_cast<cplx*>(Pb[3].p);
+    cplx* R1 = reinterpret_cast<cplx*>(Pb[4].p);
+    cplx* R2 = reinterpret_cast<cplx*>(Pb[5].p);
+    const real* kx = d_kx.p;
+    const ZSt z = zs;
+    const real dtb = real(dtb_);
+    const cplx* p = pr.p;
+    halo(p, nkx_, hbC.p);
+    const cplx* hp = hbC.p;
+    ZDer dzp;
+    if (zcomp) dzp = zderiv(0, p, nkx_, hp, DZ1.p, ZB1.p);
+    ydiff(0, p, T2.p);
+    const cplx* dyp = T2.p;
+    pfor(nsp, [=] HD(idx n) {
+      const int i = int(n % nkx_);
+      const idx kj = n / nkx_;
+      const int k = int(kj % nz_), j = int(kj / nz_);
+      if (j == 0 || j == ny_ - 1) return;
+      cplx gz(0, 0);
+      if (dzp.valid()) gz = dzp.at(j, k, i);
+      else
+        for (int l = -z.h; l <= z.h; ++l) {
+          if (l == 0) continue;
+          gz += z.a1[l + z.h] * zv(p, hp, nkx_, i, k + l, j, nz_, z.h, ny_, nkx_);
+        }
+      cplx gx = itimes(kx[i], p[n]), gy = dyp[n];
+      if (i == 0) { gx.im = 0; gy.im = 0; gz.im = 0; }
+      const idx o = kj * lp_ + i;
+      R0[o] -= dtb * gx; R1[o] -= dtb * gy; R2[o] -= dtb * gz;
+    });
+    const double c = P.visc_theta * dtb_ * nu;
+    y_factor(c, false, false, ys_vel());
+    for (int q = 0; q < 3; ++q) y_lines(reinterpret_cast<cplx*>(Pb[3 + q].p), lp_, c, false, false, 0.0, 0.0, ys_vel());
+  }
+  // visc_theta > 0, after the projection (delta in T1): rotational pressure update
+  //   p += (delta - c (D2y - kx^2) delta) / (beta dt)   (Brown, Cortez & Minion 2001; as CaNS)
+  void pressure_update(double dtb_) {
+    const int nkx_ = nkx;
+    const real* kx = d_kx.p;
+    const real c = real(P.visc_theta * dtb_ * nu), idtb = real(1.0 / dtb_);
+    ydiff(1, T1.p, T2.p);
+    const cplx *dl = T1.p, *d2 = T2.p;
+    cplx* p = pr.p;
+    pfor(nsp, [=] HD(idx n) {
+      const int i = int(n % nkx_);
+      const cplx lap = d2[n] - (kx[i] * kx[i]) * dl[n];
+      cplx a = idtb * (dl[n] - c * lap);
+      if (i == 0) a.im = 0;
+      p[n] += a;
+    });
   }
 
   // 4-5: pressure projection of r (P3..P5) into u, v, w
@@ -1842,8 +1959,11 @@ class Solver {
     }
   }
 
-  // constant flow rate: add a uniform increment to the interior mean u so that the bulk velocity is ubulk
-  void cfr_correct() {
+  // constant flow rate: add a uniform increment to the interior mean u so that the bulk velocity is ubulk.
+  // visc_theta > 0 (dtb = beta dt of the stage): the increment d g with g = (1 - c D2y)^-1 1, g = 0 at the walls,
+  // c = theta beta dt nu: what a uniform force d in r gives through the implicit solve (a uniform increment would
+  // not be a steady state of the theta-method: the laminar profile would drift near the walls)
+  void cfr_correct(double dtb = 0) {
     const int nkx_ = nkx, nz_ = nz, ny_ = ny;
     cplx* U = u.p;
     rowsum(ny_, nz_, [=] HD(int j, int k) { return double(U[(idx(j) * nz_ + k) * nkx_].re); }, d_prof.p);
@@ -1852,6 +1972,27 @@ class Solver {
     double b = 0;
     for (int j = 0; j < ny_; ++j) b += q[size_t(j)] * pr[size_t(j)];
     b /= 2.0 * nzg;
+    if (vimp && dtb > 0) {
+      // g in the (k = 0, kx = 0) line of T2 (free here), with the factors of this stage (implicit_velocity)
+      cplx* t2 = T2.p;
+      const idx st = idx(nz_) * nkx_;
+      double* gp = d_prof.p + 2 * ny_;
+      pfor(ny_, [=] HD(idx j) { t2[j * st] = cplx(real((j == 0 || j == ny_ - 1) ? 0 : 1), 0); });
+      y_lines(t2, nkx_, P.visc_theta * dtb * nu, false, false, 0.0, 0.0, ys_vel(), 1);
+      pfor(ny_, [=] HD(idx j) { gp[j] = double(t2[j * st].re); });
+      std::vector<double> g = fetch(gp, ny_);
+      double bg = 0;
+      for (int j = 0; j < ny_; ++j) bg += q[size_t(j)] * g[size_t(j)];
+      bg /= 2.0;
+      const double d = (P.ubulk - b) / bg;
+      dpdx_acc += d;
+      const real dr = real(d);
+      pfor(idx(nz_) * (ny_ - 2), [=] HD(idx n) {
+        const int k = int(n % nz_), j = int(n / nz_) + 1;
+        U[(idx(j) * nz_ + k) * nkx_].re += dr * real(gp[j]);
+      });
+      return;
+    }
     const double d = (P.ubulk - b) * 2.0 / qint;
     dpdx_acc += d;
     const real dr = real(d);
