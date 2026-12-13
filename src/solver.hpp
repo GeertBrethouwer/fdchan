@@ -232,6 +232,44 @@ struct VortPoint {
   }
 };
 
+// visc_theta > 0: r -= beta dt grad p at the interior point n (row j, plane k, mode i), D1y p = gy
+struct GradSub {
+  const cplx *p, *hp;
+  ZDer dzp;
+  cplx *R0, *R1, *R2;
+  const real* kx;
+  ZSt z;
+  int nkx, nz, ny, lp;
+  real dtb;
+  HD void operator()(idx n, int i, int k, int j, cplx gy) const {
+    if (j == 0 || j == ny - 1) return;
+    cplx gz(0, 0);
+    if (dzp.valid()) gz = dzp.at(j, k, i);
+    else
+      for (int l = -z.h; l <= z.h; ++l) {
+        if (l == 0) continue;
+        gz += z.a1[l + z.h] * zv(p, hp, nkx, i, k + l, j, nz, z.h, ny, nkx);
+      }
+    cplx gx = itimes(kx[i], p[n]);
+    if (i == 0) { gx.im = 0; gy.im = 0; gz.im = 0; }
+    const idx o = (idx(j) * nz + k) * lp + i;
+    R0[o] -= dtb * gx; R1[o] -= dtb * gy; R2[o] -= dtb * gz;
+  }
+};
+// visc_theta > 0: p += (delta - c (D2y - kx^2) delta) / (beta dt) at point n, D2y delta = d2
+struct PUpdate {
+  const cplx* dl;
+  cplx* p;
+  const real* kx;
+  real c, idtb;
+  HD void operator()(idx n, int i, cplx d2) const {
+    const cplx lap = d2 - (kx[i] * kx[i]) * dl[n];
+    cplx a = idtb * (dl[n] - c * lap);
+    if (i == 0) a.im = 0;
+    p[n] += a;
+  }
+};
+
 class Solver {
  public:
   Params P;
@@ -1140,6 +1178,18 @@ class Solver {
   }
   // f with line length L (nkx: spectral arrays; lp: the padded arrays of r)
   void y_lines(cplx* f, idx L, double c, bool isnb, bool isnt, double gb_, double gt_, YSolve ysa, idx nlines = -1) {
+    FieldPtrs<1> fp;
+    fp.p[0] = f;
+    y_lines_n<1>(fp, L, c, isnb, isnt, gb_, gt_, ysa, nlines);
+  }
+  // the solve of NF fields with the same operator and wall conditions in one pass over the lines: the factors of
+  // a line (LU, homogeneous solutions, inverse influence matrix) are read once for all fields. The arithmetic of
+  // every field is that of the solve of a single field.
+  template <int NF>
+  struct FieldPtrs { cplx* p[NF]; };
+  template <int NF>
+  void y_lines_n(FieldPtrs<NF> fp, idx L, double c, bool isnb, bool isnt, double gb_, double gt_, YSolve ysa,
+                 idx nlines = -1) {
     const int ny_ = ny, nkx_ = nkx, nz_ = nz, kl = skl, ku = sku, nb = snb, nc1_ = nc1, ncn_ = ncn;
     const real *a2b = d_a2b.p, *b2b = d_b2b.p, *kxv = d_kx.p, *c1 = d_c1.p, *cn = d_cn.p;
     const real *U = ysa.U, *Lm = ysa.L, *X = ysa.X, *E = ysa.E;
@@ -1148,7 +1198,8 @@ class Solver {
     const idx st = idx(nz_) * L;
     pfor_lines(nlines < 0 ? idx(nz_) * nkx_ : nlines, [=] HD(idx ln) {
       const int i = int(ln % nkx_);
-      cplx* F = f + (ln / nkx_) * L + i;  // F[j * st]
+      cplx* F[NF];
+      for (int f = 0; f < NF; ++f) F[f] = fp.p[f] + (ln / nkx_) * L + i;  // F[f][j * st]
       const real ca = real(1) + cr * kxv[i] * kxv[i], cb = -cr;
       auto hrow = [&](int r, int o) { return ca * a2b[r * nb + o + kl] + cb * b2b[r * nb + o + kl]; };
       auto Ui = [&](int r, int q) { return U[(idx(r) * (ku + 1) + q) * nkx_ + i]; };
@@ -1156,49 +1207,68 @@ class Solver {
       auto Xi = [&](int m, int r) { return X[(idx(m) * ny_ + r) * nkx_ + i]; };
       const cplx zero(0, 0);
       // r~ = r with zero wall values; A2 r~ in the interior rows, the wall rows the Dirichlet values of the x-mean
-      const cplx r1 = F[1 * st], rn = F[idx(ny_ - 2) * st];
-      const cplx ra1 = a2b[0 * nb + 1 + kl] * r1, ran = a2b[(ny_ - 1) * nb - 1 + kl] * rn;
-      cplx prev = zero, cur = zero;  // r~_{j-1}, r~_j (original values)
+      cplx ra1[NF], ran[NF], prev[NF], cur[NF];  // prev, cur: r~_{j-1}, r~_j (original values)
+      for (int f = 0; f < NF; ++f) {
+        const cplx r1 = F[f][1 * st], rn = F[f][idx(ny_ - 2) * st];
+        ra1[f] = a2b[0 * nb + 1 + kl] * r1;
+        ran[f] = a2b[(ny_ - 1) * nb - 1 + kl] * rn;
+        prev[f] = zero;
+        cur[f] = zero;
+      }
       for (int j = 0; j < ny_; ++j) {
-        const cplx nxt = (j + 1 <= ny_ - 2) ? F[idx(j + 1) * st] : zero;
-        if (j > 0 && j < ny_ - 1) cur = F[idx(j) * st];
-        cplx sx;
-        if (j == 0) sx = (i == 0 && !isnb) ? cplx(gb, 0) : zero;
-        else if (j == ny_ - 1) sx = (i == 0 && !isnt) ? cplx(gt, 0) : zero;
-        else sx = a2b[j * nb - 1 + kl] * prev + cur + a2b[j * nb + 1 + kl] * nxt;
-        for (int q = 1; q <= kl && q <= j; ++q) sx -= Li(j, q) * F[idx(j - q) * st];
-        F[idx(j) * st] = sx;
-        prev = cur;
-        cur = zero;
+        for (int f = 0; f < NF; ++f) {
+          const cplx nxt = (j + 1 <= ny_ - 2) ? F[f][idx(j + 1) * st] : zero;
+          if (j > 0 && j < ny_ - 1) cur[f] = F[f][idx(j) * st];
+          cplx sx;
+          if (j == 0) sx = (i == 0 && !isnb) ? cplx(gb, 0) : zero;
+          else if (j == ny_ - 1) sx = (i == 0 && !isnt) ? cplx(gt, 0) : zero;
+          else sx = a2b[j * nb - 1 + kl] * prev[f] + cur[f] + a2b[j * nb + 1 + kl] * nxt;
+          for (int q = 1; q <= kl && q <= j; ++q) sx -= Li(j, q) * F[f][idx(j - q) * st];
+          F[f][idx(j) * st] = sx;
+          prev[f] = cur[f];
+          cur[f] = zero;
+        }
       }
       for (int j = ny_ - 1; j >= 0; --j) {
-        cplx x = F[idx(j) * st];
-        for (int q = 1; q <= ku && j + q < ny_; ++q) x -= Ui(j, q) * F[idx(j + q) * st];
-        F[idx(j) * st] = (real(1) / Ui(j, 0)) * x;
+        cplx x[NF];
+        for (int f = 0; f < NF; ++f) x[f] = F[f][idx(j) * st];
+        for (int q = 1; q <= ku && j + q < ny_; ++q) {
+          const real uq = Ui(j, q);
+          for (int f = 0; f < NF; ++f) x[f] -= uq * F[f][idx(j + q) * st];
+        }
+        const real ud = real(1) / Ui(j, 0);
+        for (int f = 0; f < NF; ++f) F[f][idx(j) * st] = ud * x[f];
       }
-      // the conditions of the particular solution
-      cplx e1[4] = {zero, zero, zero, zero};
-      for (int o = 0; o <= ku && o < ny_; ++o) e1[0] += hrow(0, o) * F[idx(o) * st];
-      for (int o = -kl; o <= 0; ++o)
-        if (ny_ - 1 + o >= 0) e1[1] += hrow(ny_ - 1, o) * F[idx(ny_ - 1 + o) * st];
-      e1[0] -= ra1;
-      e1[1] -= ran;
-      if (isnb) {
-        for (int r = 0; r < nc1_; ++r) e1[2] += c1[r] * F[idx(r) * st];
-        if (i == 0) e1[2].re -= gb;
-      }
-      if (isnt) {
-        for (int r = ny_ - ncn_; r < ny_; ++r) e1[3] += cn[r] * F[idx(r) * st];
-        if (i == 0) e1[3].re -= gt;
-      }
-      cplx zz[4] = {zero, zero, zero, zero};
+      // the conditions of the particular solution and the correction with the homogeneous solutions
       const int nq = isd ? 2 : 4;
-      for (int q = 0; q < nq; ++q)
-        for (int l = 0; l < nq; ++l) zz[q] -= E[(idx(q) * 4 + l) * nkx_ + i] * e1[l];
+      cplx zz[NF][4];
+      for (int f = 0; f < NF; ++f) {
+        cplx e1[4] = {zero, zero, zero, zero};
+        for (int o = 0; o <= ku && o < ny_; ++o) e1[0] += hrow(0, o) * F[f][idx(o) * st];
+        for (int o = -kl; o <= 0; ++o)
+          if (ny_ - 1 + o >= 0) e1[1] += hrow(ny_ - 1, o) * F[f][idx(ny_ - 1 + o) * st];
+        e1[0] -= ra1[f];
+        e1[1] -= ran[f];
+        if (isnb) {
+          for (int r = 0; r < nc1_; ++r) e1[2] += c1[r] * F[f][idx(r) * st];
+          if (i == 0) e1[2].re -= gb;
+        }
+        if (isnt) {
+          for (int r = ny_ - ncn_; r < ny_; ++r) e1[3] += cn[r] * F[f][idx(r) * st];
+          if (i == 0) e1[3].re -= gt;
+        }
+        for (int q = 0; q < 4; ++q) zz[f][q] = zero;
+        for (int q = 0; q < nq; ++q)
+          for (int l = 0; l < nq; ++l) zz[f][q] -= E[(idx(q) * 4 + l) * nkx_ + i] * e1[l];
+      }
       for (int j = 0; j < ny_; ++j) {
-        cplx x = F[idx(j) * st];
-        for (int m = 0; m < nq; ++m) x += Xi(m, j) * zz[m];
-        F[idx(j) * st] = x;
+        real xm[4];
+        for (int m = 0; m < nq; ++m) xm[m] = Xi(m, j);
+        for (int f = 0; f < NF; ++f) {
+          cplx x = F[f][idx(j) * st];
+          for (int m = 0; m < nq; ++m) x += xm[m] * zz[f][m];
+          F[f][idx(j) * st] = x;
+        }
       }
     });
   }
@@ -1712,28 +1782,33 @@ class Solver {
     const cplx* hp = hbC.p;
     ZDer dzp;
     if (zcomp) dzp = zderiv(0, p, nkx_, hp, DZ1.p, ZB1.p);
-    ydiff(0, p, T2.p);
-    const cplx* dyp = T2.p;
-    pfor(nsp, [=] HD(idx n) {
-      const int i = int(n % nkx_);
-      const idx kj = n / nkx_;
-      const int k = int(kj % nz_), j = int(kj / nz_);
-      if (j == 0 || j == ny_ - 1) return;
-      cplx gz(0, 0);
-      if (dzp.valid()) gz = dzp.at(j, k, i);
-      else
-        for (int l = -z.h; l <= z.h; ++l) {
-          if (l == 0) continue;
-          gz += z.a1[l + z.h] * zv(p, hp, nkx_, i, k + l, j, nz_, z.h, ny_, nkx_);
-        }
-      cplx gx = itimes(kx[i], p[n]), gy = dyp[n];
-      if (i == 0) { gx.im = 0; gy.im = 0; gz.im = 0; }
-      const idx o = kj * lp_ + i;
-      R0[o] -= dtb * gx; R1[o] -= dtb * gy; R2[o] -= dtb * gz;
-    });
+    GradSub sub;
+    sub.p = p; sub.hp = hp; sub.dzp = dzp; sub.R0 = R0; sub.R1 = R1; sub.R2 = R2; sub.kx = kx; sub.z = z;
+    sub.nkx = nkx_; sub.nz = nz_; sub.ny = ny_; sub.lp = lp_; sub.dtb = dtb;
+    if (P.fuse_y) {  // D1y p formed in the y-sweep and used at once (no array for it)
+      const YDev D = ydev(0);
+      const idx nl = idx(nz_) * nkx_;
+      YLines<1> Ly;
+      Ly.in[0] = p; Ly.tmp[0] = T2.p;
+      pfor_lines(nl, [=] HD(idx ln) {
+        const int i = int(ln % nkx_), k = int(ln / nkx_);
+        ysweep<1>(D, Ly, nl, ln, [&](int j, const cplx* gy) { sub(idx(j) * nl + ln, i, k, j, gy[0]); });
+      });
+    } else {
+      ydiff(0, p, T2.p);
+      const cplx* dyp = T2.p;
+      pfor(nsp, [=] HD(idx n) {
+        const int i = int(n % nkx_);
+        const idx kj = n / nkx_;
+        sub(n, i, int(kj % nz_), int(kj / nz_), dyp[n]);
+      });
+    }
     const double c = P.visc_theta * dtb_ * nu;
     y_factor(c, false, false, ys_vel());
-    for (int q = 0; q < 3; ++q) y_lines(reinterpret_cast<cplx*>(Pb[3 + q].p), lp_, c, false, false, 0.0, 0.0, ys_vel());
+    // the three components in one pass over the lines (the factors of a line read once)
+    FieldPtrs<3> fr;
+    for (int q = 0; q < 3; ++q) fr.p[q] = reinterpret_cast<cplx*>(Pb[3 + q].p);
+    y_lines_n<3>(fr, lp_, c, false, false, 0.0, 0.0, ys_vel());
   }
   // visc_theta > 0, after the projection (delta in T1): rotational pressure update
   //   p += (delta - c (D2y - kx^2) delta) / (beta dt)   (Brown, Cortez & Minion 2001; as CaNS)
@@ -1741,16 +1816,24 @@ class Solver {
     const int nkx_ = nkx;
     const real* kx = d_kx.p;
     const real c = real(P.visc_theta * dtb_ * nu), idtb = real(1.0 / dtb_);
-    ydiff(1, T1.p, T2.p);
-    const cplx *dl = T1.p, *d2 = T2.p;
+    const cplx* dl = T1.p;
     cplx* p = pr.p;
-    pfor(nsp, [=] HD(idx n) {
-      const int i = int(n % nkx_);
-      const cplx lap = d2[n] - (kx[i] * kx[i]) * dl[n];
-      cplx a = idtb * (dl[n] - c * lap);
-      if (i == 0) a.im = 0;
-      p[n] += a;
-    });
+    PUpdate upd;
+    upd.dl = dl; upd.p = p; upd.kx = kx; upd.c = c; upd.idtb = idtb;
+    if (P.fuse_y) {  // D2y delta formed in the y-sweep and used at once
+      const YDev D = ydev(1);
+      const idx nl = idx(nz) * nkx_;
+      YLines<1> Ly;
+      Ly.in[0] = dl; Ly.tmp[0] = T2.p;
+      pfor_lines(nl, [=] HD(idx ln) {
+        const int i = int(ln % nkx_);
+        ysweep<1>(D, Ly, nl, ln, [&](int j, const cplx* d2) { upd(idx(j) * nl + ln, i, d2[0]); });
+      });
+    } else {
+      ydiff(1, T1.p, T2.p);
+      const cplx* d2 = T2.p;
+      pfor(nsp, [=] HD(idx n) { upd(n, int(n % nkx_), d2[n]); });
+    }
   }
 
   // 4-5: pressure projection of r (P3..P5) into u, v, w
