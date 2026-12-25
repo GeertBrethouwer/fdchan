@@ -124,6 +124,8 @@ phase cannot be fused: the Thomas sweep must reach the end of the line before an
   * `fd_order = 4, 6` with `y_closure = hichan` (default): exactly HiCHAN's (3-4-3) and (3-5-6-5-3) schemes.
   * `fd_order = 8`: interior B on 7 points (8th order on a uniform grid), explicit one-sided wall rows, rows 1
     and 2 compact with 4 B points.
+  * `y_closure = full_order`: rows 0 … p/2−2 at each wall explicit on p+1 (D1) or p+2 (D2) points, so that every row
+    is of order p; interior unchanged.
   * Each derivative is one thread per (kx, z) line: a sweep down (B f and forward elimination) and a sweep up.
 * y, explicit: Fornberg weights, central p+1 points, one-sided p+1 (D1) or p+2 (D2) points at the walls.
 * z: central stencils on the uniform periodic grid; their Fourier symbols kz′ (modified wavenumbers) are used

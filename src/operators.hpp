@@ -243,7 +243,8 @@ inline void compact_row(const std::vector<double>& y, int j, int der, const std:
 inline YDeriv make_compact(const std::vector<double>& y, int der, int p, const std::string& closure = "hichan") {
   const int n = int(y.size());
   if (p != 4 && p != 6 && p != 8) fatal("compact y differences: fd_order must be 4, 6 or 8");
-  if (closure != "hichan" && closure != "explicit_wall") fatal("y_closure must be hichan or explicit_wall");
+  if (closure != "hichan" && closure != "explicit_wall" && closure != "full_order") fatal("y_closure must be hichan, explicit_wall or full_order");
+  const bool full = closure == "full_order";
   const bool hc = (closure == "hichan") && p != 8;
   YDeriv D;
   D.n = n;
@@ -253,7 +254,7 @@ inline YDeriv make_compact(const std::vector<double>& y, int der, int p, const s
   D.up.assign(size_t(n), 0.0);
   const int hb = p / 2 - 2;  // 0 (p = 4), 1 (p = 6), 2 (p = 8)
   D.B.n = n;
-  D.B.W = std::max(3 + 2 * hb, hc ? 5 : ((der == 1) ? 5 : 6));
+  D.B.W = full ? (p + der) : std::max(3 + 2 * hb, hc ? 5 : ((der == 1) ? 5 : 6));
   D.B.s.resize(size_t(n));
   D.B.c.assign(size_t(n * D.B.W), 0.0);
   if (n < D.B.W + 2) fatal("ny too small for the compact scheme");
@@ -262,7 +263,10 @@ inline YDeriv make_compact(const std::vector<double>& y, int der, int p, const s
     const int jj = bot ? j : n - 1 - j;  // distance from the nearest wall
     std::vector<int> ia, ib;
     auto mir = [&](int k) { return bot ? k : n - 1 - k; };
-    if (jj == 0) {
+    if (full && jj <= hb) {
+      // Explicit polynomial-exact closure, with full-order compact interior unchanged.
+      for (int k = 0; k < p + der; ++k) ib.push_back(mir(k));
+    } else if (jj == 0) {
       if (hc) {
         ia = {mir(1)};
         const int w = (der == 1) ? 3 : 4;

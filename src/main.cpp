@@ -201,9 +201,11 @@ int main(int argc, char** argv) {
   if (root) S.print_setup();
   if (P.init_type == "restart") {
     read_restart(S, P.restart_file);
+    if (!S.fields_finite()) fatal("non-finite restart velocity or scalar");
     S.project_current();
   } else {
     S.init_flow();
+    if (!S.fields_finite()) fatal("non-finite initial velocity or scalar");
   }
   // log.dat and stats.dat in the format of HiCHAN (columns, headers, number formats)
   std::FILE* lg = nullptr;
@@ -217,6 +219,7 @@ int main(int argc, char** argv) {
   }
   auto log_line = [&]() {
     Solver::Log L = S.diagnostics();  // collective
+    if (!std::isfinite(L.div) || L.div > 1e3) fatal("non-finite or excessive divergence");
     std::vector<double> sg;            // dS/dy of the mean scalars at the bottom and top walls
     for (int n = 0; n < S.nsc; ++n) {
       const std::vector<double> g = S.D1.apply(S.mean_of(S.Sf[n].p));
@@ -396,6 +399,8 @@ int main(int argc, char** argv) {
     g_timer.tic(tm_rk);
     S.advance();
     g_timer.toc(tm_rk);
+    // Scan complete prognostic state before statistics or restart output.
+    if (!S.fields_finite()) fatal("non-finite velocity, scalar or time");
     // statistics first: they need phi of the last stage, which the log line overwrites
     g_timer.tic(tm_stats);
     if (P.iout_stats > 0 && S.step % P.iout_stats == 0 && S.time >= P.tstats_start) sample();

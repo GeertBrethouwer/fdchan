@@ -5,7 +5,8 @@
 //      for the difference schemes), also a Neumann value on both walls with a balancing source;
 //   3. hydrostatic balance: Ri = 2, gravity -y, linear stratification, the velocity stays zero;
 //   4. the three forms of the advection term (advective, divergence, skew) agree on a
-//      divergence-free flow to the truncation error.
+//      divergence-free flow to the truncation error;
+//   5. fields_finite: a NaN in v or an infinite imaginary part of a scalar on the last rank is seen by all ranks.
 //
 //   make CXX=g++ build/test_scalars && build/test_scalars                    (one rank)
 //   make MPI=1 MPICXX=mpicxx build/test_scalars && mpirun -n 3 build/test_scalars
@@ -230,6 +231,28 @@ int main(int argc, char** argv) {
       std::snprintf(name, sizeof(name), "scal_form %s vs advective (truncation error, 40 steps)", form[f]);
       report(name, e, 1e-2);
     }
+  }
+
+  // ---- 5. detection of non-finite fields on one rank only
+  {
+    Params P = base();
+    P.nscal = 2;
+    Solver S(P);
+    S.init_flow();
+    report("fields_finite: finite fields accepted", S.fields_finite() ? 0 : 1, 0.5);
+    const bool last = g_comm.rank == g_comm.size - 1;
+    const real inf = std::numeric_limits<real>::infinity(), nan = std::numeric_limits<real>::quiet_NaN();
+    auto poison = [&](DArray<cplx>& f, cplx bad) {
+      const std::vector<cplx> good = f.host();
+      std::vector<cplx> h = good;
+      if (last) h[h.size() / 2] = bad;
+      f.upload(h.data());
+      const bool seen = !S.fields_finite();
+      f.upload(good.data());
+      return seen;
+    };
+    report("fields_finite: NaN in v on the last rank found", poison(S.v, cplx(nan, 0)) ? 0 : 1, 0.5);
+    report("fields_finite: Inf in Im(s2) on the last rank found", poison(S.Sf[1], cplx(0, inf)) ? 0 : 1, 0.5);
   }
 
   if (root) std::printf(ok ? "scalars: OK\n" : "scalars: FAIL\n");

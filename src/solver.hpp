@@ -805,6 +805,19 @@ class Solver {
       for (int j = 0; j < ny; ++j) f[size_t(j)] = h[size_t(j)] / nrm;
       lam2y = nrm;
     }
+    // Wider one-sided closures may have complex diffusive eigenvalues.
+    // Use a conservative induced infinity-norm bound, not a single power
+    // iteration estimate, for adaptive explicit diffusion with full_order.
+    if(cmp && P.y_closure == "full_order") {
+      std::vector<double> bound(ny,0.), b(ny,0.);
+      for(int k=0;k<ny;++k) {
+        b[k]=1.;
+        auto col=D2.apply(b);
+        b[k]=0.;
+        for(int j=1;j<ny-1;++j) bound[j]+=std::abs(col[j]);
+      }
+      lam2y=*std::max_element(bound.begin(),bound.end());
+    }
   }
 
   double kxmax() const { return 2 * M_PI * (nkx - 1) / P.lx; }
@@ -1626,7 +1639,8 @@ class Solver {
     if (vimp) dm = nu * (std::max(0.0, 1 - 2 * P.visc_theta) * (kxm2 * kxm2 + lam2y) + lam2z);
     for (int n = 0; n < nsc; ++n)
       dm = std::max(dm, kap[n] * (std::max(0.0, 1 - 2 * P.scal_theta[n]) * (kxm2 * kxm2 + lam2y) + lam2z));
-    const double dtv = P.cfl_visc / dm;
+    const double cvis = P.y_scheme=="compact" && P.y_closure=="full_order" ? std::min(P.cfl_visc,1.5) : P.cfl_visc;
+    const double dtv = cvis / dm;
     double d = std::min({dta, dtv, P.dt_max});
     // internal gravity waves (as HiCHAN): |lambda| <= N, N^2 = |Ri| max |dS/dy| of the mean profile
     for (int n = 0; n < nsc; ++n)
@@ -2245,6 +2259,21 @@ class Solver {
       }
     return integrate(e);
   }
+  // Boolean reductions, not MAX(NaN), across all local Fourier coefficients and all ranks.
+  bool fields_finite() const {
+    // Pack pointers by value into the device functor: one scan and one
+    // reduction regardless of the number of transported scalars.
+    struct Fields { const cplx* p[3+NSMAX]; };
+    Fields f{}; f.p[0]=u.p; f.p[1]=v.p; f.p[2]=w.p;
+    for(int n=0;n<nsc;++n) f.p[3+n]=Sf[n].p;
+    const int nf=3+nsc;
+    double bad=reduce_max(nsp,[=] HD(idx i) {
+      for(int n=0;n<nf;++n) if(!finite_cplx(f.p[n][i])) return 1.0;
+      return 0.0;
+    });
+    if (!std::isfinite(time) || !std::isfinite(dt)) bad=1.0;
+    return g_comm.allmax(bad)==0.0;
+  }
   double max_divergence() {
     const int nkx_ = nkx, nz_ = nz, ny_ = ny;
     ydiff(0, v.p, T1.p);
@@ -2266,7 +2295,7 @@ class Solver {
           if (l == 0) continue;
           d += z.a1[l + z.h] * zv(Wv, hW, nkx_, i, k + l, j, nz_, z.h, ny_, nkx_);
         }
-      return sqrt(abs2(d));
+      return finite_cplx(d) ? sqrt(abs2(d)) : HUGE_VAL;
     }));
   }
   struct Log {

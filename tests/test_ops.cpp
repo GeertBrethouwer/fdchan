@@ -23,6 +23,47 @@ static double maxerr_d(const std::vector<double>& y, int der, int p) {
   return e;
 }
 
+// y_closure = full_order: every row, the walls included, is exact for polynomials up to degree p and the max error
+// converges at order p (the hichan and explicit_wall closures are of lower order in the wall rows)
+static bool full_order_test() {
+  std::printf("\ny_closure = full_order: exactness for y^0..y^p and order (ny = 33 -> 65), all rows incl. walls\n");
+  bool ok = true;
+  for (int p : {4, 6, 8})
+    for (int der : {1, 2}) {
+      double e[2], poly = 0;
+      for (int g = 0; g < 2; ++g) {
+        const std::vector<double> y = make_ygrid(g == 0 ? 33 : 65, "tanh", 3.0);
+        const YDeriv D = make_compact(y, der, p, "full_order");
+        std::vector<double> f(y.size()), ex(y.size());
+        auto err = [&]() {
+          const std::vector<double> d = D.apply(f);
+          double m = 0;
+          for (size_t j = 0; j < y.size(); ++j) m = std::max(m, std::abs(d[j] - ex[j]));
+          return m;
+        };
+        if (g == 0)
+          for (int m = 0; m <= p; ++m) {
+            for (size_t j = 0; j < y.size(); ++j) {
+              f[j] = std::pow(y[j], m);
+              ex[j] = der == 1 ? (m > 0 ? m * std::pow(y[j], m - 1) : 0.0) : (m > 1 ? m * (m - 1) * std::pow(y[j], m - 2) : 0.0);
+            }
+            poly = std::max(poly, err());
+          }
+        for (size_t j = 0; j < y.size(); ++j) {
+          const double t = 5.3 * y[j] + 0.4;
+          f[j] = std::sin(t) + std::exp(y[j]);
+          ex[j] = (der == 1 ? 5.3 * std::cos(t) : -5.3 * 5.3 * std::sin(t)) + std::exp(y[j]);
+        }
+        e[g] = err();
+      }
+      const double rate = std::log2(e[0] / e[1]);
+      const bool good = poly < (der == 1 ? 1e-10 : 1e-8) && rate > p - 0.5;
+      ok = ok && good;
+      std::printf("  p = %d D%d: polynomials %.1e, error %.2e -> %.2e (rate %.1f) %s\n", p, der, poly, e[0], e[1], rate, good ? "ok" : "WRONG");
+    }
+  return ok;
+}
+
 // dense LU with partial pivoting
 static std::vector<double> dense_solve(std::vector<double> M, std::vector<double> b, int n) {
   std::vector<int> piv(static_cast<size_t>(n));
@@ -171,11 +212,11 @@ int main() {
   }
 
   std::printf("\nPressure system (phi, D1 phi), banded LU with pivoting vs dense LU\n");
-  for (std::string sch : {"compact", "explicit"})
+  for (std::string sch : {"compact", "full_order", "explicit"})
     for (int p : {4, 6, 8})
       for (int ny : {33, 129, 385}) {
         std::vector<double> y = make_ygrid(ny, "tanh", 3.0);
-        YDeriv D1 = sch == "compact" ? make_compact(y, 1, p) : make_explicit(y, 1, p);
+        YDeriv D1 = sch != "explicit" ? make_compact(y, 1, p, sch == "compact" ? "hichan" : sch) : make_explicit(y, 1, p);
         BandMat G0, G1;
         make_pressure_system(D1, G0, G1);
         const int N = 2 * ny, K = std::max(G0.kl, G0.ku);
@@ -249,10 +290,12 @@ int main() {
             worst_div = std::max(worst_div, pd / pn);
           }
         }
-        std::printf("  %-8s p = %d ny = %3d kl = %d ku = %d: |phi - phi_dense|/|phi| %.1e, |psi - D1 phi|/|psi| %.1e, "
+        std::printf("  %-10s p = %d ny = %3d kl = %d ku = %d: |phi - phi_dense|/|phi| %.1e, |psi - D1 phi|/|psi| %.1e, "
                     "factored once: %s\n",
                     sch.c_str(), p, ny, G0.kl, G0.ku, worst, worst_div,
                     fact_mismatch == 0 ? "identical" : (std::string("max|diff|/max|x| ") + fmt(fact_maxrel)).c_str());
       }
-  return 0;
+  const bool ok = full_order_test();
+  std::printf(ok ? "operators: OK\n" : "operators: FAIL\n");
+  return ok ? 0 : 1;
 }

@@ -21,7 +21,7 @@ struct Params {
   std::string y_scheme = "compact";  // compact (4, 6, 8) | explicit (2, 4, 6, 8)
   std::string nl_form = "rotational";  // FDCHAN: rotational (9 x-FFTs per stage) | advective (15);
                                        // SCCHAN: divergence (default for it, 13) | skew (33)
-  std::string y_closure = "hichan";  // compact wall closures: hichan | explicit_wall
+  std::string y_closure = "hichan";  // compact wall closures: hichan | explicit_wall | full_order
   int fd_order_z = 0;  // 0: same as fd_order
   std::string z_scheme = "explicit";  // explicit (fd_order_z 2, 4, 6, 8) | compact (fd_order_z 4, 6, 8)
   bool dealias = true;

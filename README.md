@@ -92,7 +92,7 @@ The input is a text file with `key = value` lines (`!` or `#` start a comment); 
 | `lx, lz` | 4π, 2π | box size (channel half height 1) |
 | `grid_type`, `grid_alpha` | tanh, 3.0 | `tanh` (as HiCHAN: y = tanh(α(ξ−½))/tanh(α/2)), `uniform`, `cosine` |
 | `y_scheme` | compact | `compact` (`fd_order` 4, 6 or 8) or `explicit` (`fd_order` 2, 4, 6 or 8) |
-| `y_closure` | hichan | compact wall closures for orders 4 and 6: `hichan` (exactly HiCHAN's (3-4-3) and (3-5-6-5-3) schemes) or `explicit_wall`; order 8 always uses explicit wall rows |
+| `y_closure` | hichan | compact wall closures for orders 4 and 6: `hichan` (exactly HiCHAN's (3-4-3) and (3-5-6-5-3) schemes) or `explicit_wall`; order 8 then always uses explicit wall rows. `full_order` (orders 4, 6, 8): see *Full-order wall closure* |
 | `fd_order`, `fd_order_z` | 6, = fd_order | order of the y and z differences |
 | `z_scheme` | explicit | `explicit` (`fd_order_z` 2, 4, 6, 8) or `compact` (`fd_order_z` 4, 6, 8); compact needs ≥ 30 / 40 / 49 z-planes per rank (double precision) |
 | `nl_form` | rotational | `rotational` or `advective` |
@@ -152,7 +152,8 @@ so the same tools read both.
 * `stats.dat`: time-weighted averages (weight Δt × `iout_stats`) of `U V W uu vv ww uv uw vw P pp` against y:
   the means, the moments ⟨f′g′⟩ (Parseval in x, averages over z), and the pressure of the last RK stage. As in
   HiCHAN the mean (kx = kz = 0) mode of the pressure is not computed, so P is 0 and pp is the variance of its
-  fluctuations; with `nl_form = rotational` it is the total pressure p + |u|²/2. Then per scalar n
+  fluctuations; with `nl_form = rotational` it is the total pressure p + |u|²/2. The pressure of the last stage belongs
+  to the time t − Δt/6, not to the time t of the velocity (3 and 4 stages); compared at t it is only first-order accurate. Then per scalar n
   `S<n> s<n>s<n> us<n> vs<n> ws<n>` (mean, variance, fluxes). Format `es16.7e3`, three header lines. After a
   restart the averages continue those of the previous runs (`restart.bin.stats`, `stats_restart`), as in HiCHAN.
 * `samples/restart_t<time>.bin` (with `iout_samples` or `tout_samples`): restart files kept as time samples, in the
@@ -197,6 +198,19 @@ so the same tools read both.
 | `examples/retau180` | Re_τ = 180 in HiCHAN's box (4π × 4π/3), for a GPU |
 | `examples/arrhenius_bench.sh` | time per step of FDCHAN and HiCHAN on one Arrhenius GH200 |
 
+## Full-order wall closure
+
+`y_closure = full_order` replaces the wall rows that have no centred compact stencil (1, 2 or 3 per wall for order 4, 6
+or 8) by explicit rows on p+1 (D1) and p+2 (D2) points, exact for polynomials of degree p. The compact interior is
+unchanged. All rows then converge at order p in the max norm (`make test`), instead of the 3rd to 5th order of the
+other closures. The default stays `hichan`.
+
+* **Cost** (32 × 65 × 32, one scalar, one CPU core): about 6 % (6th order) and 10–20 % (8th) more time per step; the pressure band grows to
+  2p (4p + 1 diagonals), and with it the memory of stored factors.
+* **Time step:** the explicit viscous limit uses a bound of the norm of D2 (its eigenvalues can be complex) and
+  `cfl_visc` is capped at 1.5. This matters only where the viscous limit sets Δt; `visc_theta = 0.5` avoids it.
+* Not yet run on a GPU.
+
 ## Tests
 
 | test | result |
@@ -204,7 +218,8 @@ so the same tools read both.
 | compact z (`make test`, `tests/test_zcompact.cpp`; with MPI on several ranks) | D1z, D2z of order 4, 6, 8 against the exact answer of the periodic scheme: round-off on 1–4 ranks, also uneven slabs and single precision; against the true derivative: orders 4.0, 6.0, 8.0 |
 | `visc_theta` (implicit viscous terms) | `visc_theta = 0` bit-identical to the explicit code (without FMA contraction; 1–2 ranks, compact z, scalars, `overlap_scalars`, `p_chunks`). Laminar flow (Re = 100, ny = 65) at 30 × the explicit viscous Δt: θ = 0 diverges, θ = 0.5 and 1 keep the exact parabola (Re_τ = 17.32, cfr and cpg). TS wave (examples/ts_wave): θ = 0.5 as accurate as explicit (ω_i error 3.4e-7) and stable up to Δt = 0.2 (2.7 × the explicit limit, error 1.5e-7; explicit diverges at 0.1); θ = 1 first order (7.6e-6). Turbulent channel 32 × 65 × 48 with a scalar: 1, 2, 3 ranks and the overlap options agree to 7e-15; time convergence of the fields ratio 7–7.5 per halving of Δt (explicit 8) |
 | compact z, full solver | turbulent channel 32 × 65 × 96 (100): divergence ≤ 8e-15, 1 and 2 ranks agree to all printed digits; explicit z unchanged (bit-identical on 1, 2, 3, 5 ranks) |
-| operators (`make test`) | explicit D1, D2 converge at orders 2–8 on a tanh grid; compact schemes at the order of their wall rows in the max norm |
+| operators (`make test`) | explicit D1, D2 converge at orders 2–8 on a tanh grid; compact schemes at the order of their wall rows in the max norm (`full_order`: 4, 6, 8) |
+| non-finite values (`make test`) | a NaN or Inf in one coefficient on one rank stops the run: all velocity and scalar coefficients are checked after every step, at the start and after reading a restart file (a max reduction alone can hide a NaN) |
 | pressure solver | banded LU with pivoting vs dense LU, ny = 33–385, k = 0.1–1e4, all schemes: 1e-12 or better, D1 φ to round-off; factorised once + substitutions: identical to factorising in every solve (to round-off where the compiler fuses multiply-adds differently) |
 | scalars (`make test`, `tests/test_scalars.cpp`; with MPI on several ranks) | decay of single modes (Dirichlet/Neumann, mean and non-mean, θ = 0, 0.5, 1) against the exact decay: 6e-8 (θ ≤ 0.5), Neumann case 3rd order in y (the wall closures); steady quadratic profiles with Neumann walls and sources: 3e-11; hydrostatic balance (Ri = 2): velocity stays at 1e-17; advective, divergence and skew forms agree to the truncation error; the same on 2 ranks; single precision to round-off (≤ 2e-4) |
 | scalars, full solver | turbulent channel 32 × 65 × 100 with two scalars, compact z: 1 and 2 ranks agree to all printed digits; restart written on 1 rank, read on 2: identical; restart without scalars read with `nscal = 2` |

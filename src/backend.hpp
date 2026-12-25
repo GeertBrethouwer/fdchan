@@ -114,6 +114,14 @@ HD inline cplx& operator-=(cplx& a, cplx b) { a.re -= b.re; a.im -= b.im; return
 HD inline cplx conj(cplx a) { return cplx(a.re, -a.im); }
 HD inline cplx itimes(real k, cplx a) { return cplx(-k * a.im, k * a.re); }  // i k a
 HD inline real abs2(cplx a) { return a.re * a.re + a.im * a.im; }
+// Avoid NaN-masking max reductions. Do not compile finite checks with finite-math-only.
+HD inline bool finite_cplx(cplx a) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+  return isfinite(a.re) && isfinite(a.im);
+#else
+  return std::isfinite(a.re) && std::isfinite(a.im);
+#endif
+}
 
 // ------------------------------------------------------------------ device memory
 #ifdef FD_GPU
