@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -39,6 +40,9 @@
 #define gpuEventRecord cudaEventRecord
 #define gpuEventDestroy cudaEventDestroy
 #define gpuStreamWaitEvent cudaStreamWaitEvent
+#define gpuEventCreate cudaEventCreate
+#define gpuEventElapsedTime cudaEventElapsedTime
+#define gpuEventSynchronize cudaEventSynchronize
 #elif defined(FD_HIP)
 #include <hip/hip_runtime.h>
 #define FD_GPU 1
@@ -63,6 +67,9 @@
 #define gpuEventRecord hipEventRecord
 #define gpuEventDestroy hipEventDestroy
 #define gpuStreamWaitEvent hipStreamWaitEvent
+#define gpuEventCreate hipEventCreate
+#define gpuEventElapsedTime hipEventElapsedTime
+#define gpuEventSynchronize hipEventSynchronize
 #else
 #define HD
 #include <atomic>
@@ -160,6 +167,30 @@ struct Event {
 #endif
   Event(const Event&) = delete;
   Event& operator=(const Event&) = delete;
+};
+// event with timing (timing = 1: the parts of the pipelined pressure step, measured on the GPU streams without
+// synchronisation); on the CPU a host time stamp (the work is then synchronous)
+struct TEvent {
+#ifdef FD_GPU
+  gpuEvent_t e{};
+  TEvent() { gpu_check(gpuEventCreate(&e), "timing event"); }
+  ~TEvent() { gpuEventDestroy(e); }
+  void record() { gpu_check(gpuEventRecord(e, g_stream), "timing event record"); }
+  void wait_done() { gpu_check(gpuEventSynchronize(e), "timing event sync"); }
+  static double ms(const TEvent& a, const TEvent& b) {
+    float t = 0;
+    gpu_check(gpuEventElapsedTime(&t, a.e, b.e), "event elapsed time");
+    return double(t);
+  }
+#else
+  double t = 0;
+  TEvent() {}
+  void record() { t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+  void wait_done() {}
+  static double ms(const TEvent& a, const TEvent& b) { return 1000 * (b.t - a.t); }
+#endif
+  TEvent(const TEvent&) = delete;
+  TEvent& operator=(const TEvent&) = delete;
 };
 inline stream_t new_stream() {
 #ifdef FD_GPU

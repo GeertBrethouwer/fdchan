@@ -11,6 +11,7 @@
 #pragma once
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -26,6 +27,8 @@ enum TimerId {
   tm_p_rhs, tm_pack, tm_p_lu, tm_p_grad,  // parts of the pressure step
   tm_snl, tm_ssolve,                      // scalars: explicit terms (part of tm_nl), update and implicit y-solve
   tm_vsolve,                              // visc_theta > 0: grad p, implicit y-solve of u, v, w, pressure update
+  // p_chunks > 1: parts of the pipelined pressure step, GPU time on the streams (timing events, no synchronisation)
+  tm_pp_total, tm_pp_pack, tm_pp_zfft, tm_pp_lu, tm_pp_wait, tm_pp_a2af, tm_pp_a2ab,
   NTM
 };
 
@@ -34,6 +37,9 @@ struct Timer {
   bool paused = false;  // set while work for another stream is issued (overlap): no timing, no synchronisation
   double ttot[NTM] = {}, tbeg[NTM] = {};
   long ncall[NTM] = {};
+  long gen = 0;                       // incremented by start(): measurements issued before it are discarded
+  std::function<void()> before_report;  // reads the last pending event measurements
+  void add(int id, double s) { ttot[id] += s; ++ncall[id]; }
 
   static double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -74,6 +80,7 @@ struct Timer {
     sync();
     // count only the time loop (not the set-up, the initial projection and the first log line)
     for (int i = 0; i < NTM; ++i) { ttot[i] = 0; ncall[i] = 0; }
+    ++gen;
     if (g_comm.root()) {
       fs = std::fopen((dir + "/timing_steps.dat").c_str(), "w");
       if (!fs) fatal("cannot open timing_steps.dat");
@@ -129,6 +136,7 @@ struct Timer {
   void report(long nsteps, double npoints, const std::string& dir) {
     if (!on) return;
     toc(tm_loop);
+    if (before_report) before_report();
     flush();
     const int np = g_comm.size;
     double tmin[NTM], tmax[NTM], tsum[NTM];
@@ -201,6 +209,35 @@ struct Timer {
                    100 * comm / tloop, 1000 * comm / ns);
       std::fprintf(u, " (x-FFTs and halo exchanges include the calls in the diagnostics of the log output)\n");
       if (!sync_gpu) std::fprintf(u, " (timing_sync = 0: GPU work may be attributed to a later part)\n");
+      if (ncall[tm_pp_total] > 0) {
+        // the pipelined pressure step: the main stream runs packing, z-FFTs and solves of one chunk while the
+        // all-to-alls of the other chunks run on the communication stream
+        const Row pr[] = {
+            {"pipelined pressure step (main stream)", tm_pp_total},
+            {"  packing, unpacking, transposes", tm_pp_pack},
+            {"  z-FFTs", tm_pp_zfft},
+            {"  banded LU solves (phi, D1 phi)", tm_pp_lu},
+            {"  waiting for the all-to-alls", tm_pp_wait},
+            {np == 1 ? "all-to-alls to the kx-slabs (local copy)" : "all-to-alls to the kx-slabs (comm. stream)", tm_pp_a2af},
+            {np == 1 ? "all-to-alls back (local copy)" : "all-to-alls back (comm. stream)", tm_pp_a2ab},
+        };
+        std::fprintf(u, "%s pipelined pressure step (p_chunks): GPU time on the streams from timing events (no "
+                     "synchronisation),\n part of 'rest of the pressure' above\n", dash);
+        for (const Row& r : pr) {
+          const double m = tsum[r.id] / np;
+          std::fprintf(u, " %-43s%8ld%11.3f%11.3f%11.3f%8.1f%11.3f\n", r.name, ncall[r.id], tmin[r.id], m, tmax[r.id],
+                       100 * m / tloop, 1000 * m / ns);
+        }
+        const double a2a = (tsum[tm_pp_a2af] + tsum[tm_pp_a2ab]) / np, hid = a2a - tsum[tm_pp_wait] / np;
+        std::fprintf(u, " %-43s%8s%11s%11.3f%11s%8.1f%11.3f\n", "all-to-all time hidden behind computation", "", "", hid,
+                     "", 100 * hid / tloop, 1000 * hid / ns);
+#ifdef FD_GPU
+        if (a2a > 0) std::fprintf(u, " (%.0f %% of the all-to-all time is hidden)\n", 100 * hid / a2a);
+#else
+        std::fprintf(u, " (CPU build: nothing overlaps; the all-to-alls run between the parts of the main stream and are\n"
+                        " included in its total, so 'waiting' and 'hidden' have no meaning here)\n");
+#endif
+      }
     }
     // time per step: distribution and spikes
     const int W = 4 + NPART, nh = int(hist.size()) / W;

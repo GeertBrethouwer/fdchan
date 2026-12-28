@@ -139,6 +139,23 @@ Scalars (HiCHAN's `&scalars` and `&buoyancy` items; lists are comma or space sep
 the peaks of the rms and shear-stress profiles in wall units (FDCHAN or HiCHAN `stats.dat`). RE is `re` of the run;
 without it, it is read from the run's input file (`input.txt` or `*.nml` next to `stats.dat` or one directory up).
 
+Profiling on Arrhenius: `examples/arrhenius_profile.sh`, submitted from a run directory with the production
+number of nodes (`sbatch -A <project> -N 2 $HOME/fdchan/examples/arrhenius_profile.sh`), runs the case for a few
+steps (1) without profiler (the timers, with the parts of the pipelined pressure step), (2) under Nsight Systems
+and (3) under Nsight Compute, both on rank 0 only, and writes `profile_<jobid>/profile_summary.txt`; the run
+directory is not changed. Its tools, adapted from stag4dns, also work on their own:
+
+| tool | input | gives |
+|---|---|---|
+| `tools/kernel_groups.py` | `nsys stats -r cuda_gpu_kern_sum -f csv` | GPU kernel time per FDCHAN function and per kernel |
+| `tools/nsys_gaps.py` | `nsys stats -r cuda_gpu_trace -f csv` | GPU idle time, overlap of the streams, idle gaps by neighbouring kernels, what the NCCL kernels follow |
+| `tools/nsys_idle.py` | `nsys export --type sqlite` | what the host does (CUDA API calls) while the GPU is idle |
+| `tools/ncu_summary.py` | `ncu --page raw --csv --metrics ...` | per kernel: time, DRAM traffic (words per grid point), bandwidth, % of peaks, registers, occupancy, cache hit rates, coalescing, spills |
+| `tools/ncu_stalls.py` | `ncu --page raw --csv` (full set) | warp stall reasons, instructions and loads per grid point |
+
+Most kernels are one template (`k_pfor`) with a lambda; `tools/kname.py` names them after the function in which
+the lambda is written (`pfor Solver::project #3`), from the demangled name.
+
 ## Output
 
 `log.dat` and `stats.dat` have the same columns, headers and number formats as HiCHAN's, scalar columns included,
@@ -177,7 +194,12 @@ so the same tools read both.
     the communication. For each part it gives the number of calls, the min/mean/max over the MPI ranks (load
     imbalance), the percentage of the time loop and the time per step. It also gives the distribution of the
     time per step (min/median/mean/max), the number of steps slower than 2× the median, and the 10 slowest steps
-    with their breakdown.
+    with their breakdown. With `p_chunks > 1` the parts of the pipelined pressure step overlap, so they are not
+    timed with the wall clock (that would remove the overlap) but with timing events on the GPU streams, read a
+    step later without any synchronisation. An extra block gives the time of the main stream (packing and
+    transposes, z-FFTs, banded LU solves, waiting for the all-to-alls), the time of the all-to-alls on the
+    communication stream (to the kx-slabs and back), and how much of the all-to-all time is hidden behind the
+    computation. These times are part of "rest of the pressure" in the table above. On the CPU nothing overlaps.
   * `timing_steps.dat`: one line per time step. Columns: step, t, Δt, the wall-clock time of the step (slowest
     rank, fastest rank, mean), and the time of the step spent in the nonlinear terms, pressure, all-to-alls, halo
     exchanges and output (max over the ranks).
@@ -196,6 +218,7 @@ so the same tools read both.
 | `examples/turb_scalars` | `turb_coarse` with two scalars: a weakly stably stratified one (Ri = 0.05, D/D) and a passive one with a Neumann wall and sources, skew form |
 | `examples/retau180` | Re_τ = 180 in HiCHAN's box (4π × 4π/3), for a GPU |
 | `examples/arrhenius_bench.sh` | time per step of FDCHAN and HiCHAN on one Arrhenius GH200 |
+| `examples/arrhenius_profile.sh` | timers, Nsight Systems and Nsight Compute profile of a run directory (see Tools) |
 
 ## Tests
 
