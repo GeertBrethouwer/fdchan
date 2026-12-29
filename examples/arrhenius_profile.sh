@@ -24,6 +24,7 @@
 #   NCU_SKIP    kernel launches skipped before Nsight Compute measures (default 0)
 #   NCU_COUNT   kernel launches measured by Nsight Compute (default 300)
 #   NCU_SET     Nsight Compute section set (default full; 'basic' is much faster)
+#   EXTRA       input items added to all profile runs, lines separated by ';' (e.g. EXTRA='overlap_scalars = 0')
 #   KERNELS     regular expression of the (demangled) kernel names for Nsight Compute (default: FDCHAN's and
 #               cuFFT's kernels; NCCL kernels cannot be measured, their replay needs the other ranks)
 #
@@ -95,6 +96,7 @@ mkin() {   # mkin <dir> <nstep>
     echo "nstep = $2"; echo "data_dir = data"; echo "timing = 1"; echo "timing_sync = 1"
     echo "iout_restart = 0"; echo "iout_save_stats = 0"; echo "iout_stats = 0"; echo "iout_samples = 0"; echo "tout_samples = 0"
     echo "final_restart = 0"
+    [ -n "${EXTRA:-}" ] && echo "$EXTRA" | tr ';' '\n' | sed 's/^ *//' 
     [ -n "$RF" ] && case $RF in /*) echo "restart_file = $RF" ;; *) echo "restart_file = $RUN/$RF" ;; esac
   } > $1/input.txt
 }
@@ -114,7 +116,7 @@ runfd() {   # run, and note the exit code and the end of run.log in the summary 
 {
 echo "FDCHAN profile, job ${SLURM_JOB_ID:-}, $(date), $NNODES node(s), $NR ranks, nodes ${SLURM_JOB_NODELIST:-$(hostname)}"
 echo "fdchan $(cd $FD && git log -1 --format='%h %s' 2>/dev/null) ($(cd $FD && git rev-parse --abbrev-ref HEAD 2>/dev/null))"
-echo "executable $EXE; run directory $RUN"
+echo "executable $EXE; run directory $RUN${EXTRA:+; extra input: $EXTRA}"
 nvidia-smi --query-gpu=name,memory.total,clocks.max.sm,clocks.max.mem --format=csv,noheader | head -1
 } > $SUM
 
