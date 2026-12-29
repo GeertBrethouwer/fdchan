@@ -32,6 +32,7 @@ struct Params {
   // time
   long nstep = 1000;
   double tmax = 1e30, wall_time_max = 1e30;
+  bool final_restart = true;  // write data_dir/restart.bin at the end of the run (false: e.g. profiling runs)
   bool fixed_dt = false;
   double dt = 1e-4, dt_max = 0.05, dt_growth = 1.1;
   double cfl = 1.2, cfl_visc = 2.0;
@@ -142,7 +143,7 @@ struct Params {
     I("nx", nx); I("ny", ny); I("nz", nz); D("lx", lx); D("lz", lz); S("grid_type", grid_type);
     D("grid_alpha", grid_alpha); I("fd_order", fd_order); S("y_scheme", y_scheme); S("y_closure", y_closure); S("nl_form", nl_form); I("fd_order_z", fd_order_z); S("z_scheme", z_scheme); B("dealias", dealias);
     D("re", re); S("forcing", forcing); D("ubulk", ubulk); D("dpdx", dpdx);
-    L("nstep", nstep); D("tmax", tmax); D("wall_time_max", wall_time_max); B("fixed_dt", fixed_dt);
+    L("nstep", nstep); D("tmax", tmax); D("wall_time_max", wall_time_max); B("fixed_dt", fixed_dt); B("final_restart", final_restart);
     D("dt", dt); D("dt_max", dt_max); D("dt_growth", dt_growth); D("cfl", cfl); D("cfl_visc", cfl_visc); D("visc_theta", visc_theta); I("rk_stages", rk_stages);
     S("init_type", init_type); D("init_amp", init_amp); I("init_seed", init_seed); I("mode_kx", mode_kx);
     I("mode_kz", mode_kz); S("restart_file", restart_file); S("mode_file", mode_file); B("reset_time", reset_time);

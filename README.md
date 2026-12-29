@@ -100,6 +100,7 @@ The input is a text file with `key = value` lines (`!` or `#` start a comment); 
 | `re` | 2800 | U h/ν |
 | `forcing`, `ubulk`, `dpdx` | cfr, 1, 0 | `cfr` keeps the bulk velocity at `ubulk`; `cpg` applies −dp/dx = `dpdx` |
 | `nstep`, `tmax`, `wall_time_max` | 1000, ∞, ∞ | stop criteria (steps of this run, simulation time, seconds) |
+| `final_restart` | true | write `restart.bin` at the end of the run (`false` for test and profiling runs) |
 | `fixed_dt`, `dt`, `dt_max`, `dt_growth` | false, 1e-4, 0.05, 1.1 | fixed or adaptive time step |
 | `cfl`, `cfl_visc` | 1.2, 2.0 | RK3 limits (< √3 advective, < 2.51 diffusive) |
 | `visc_theta` | 0 | θ of the viscous term in x and y: 0 explicit; 0.5 Crank–Nicolson (recommended), 1 implicit Euler (first order). With θ ≥ 0.5 the viscous limit of Δt keeps only the explicit z-part (ν λ_z), so near-wall refinement in y (high Schmidt or Prandtl numbers, low Re) no longer limits Δt; `cfl_visc` then limits only z (and x, y for θ < 0.5). Costs one banded y-solve per velocity component, ∇p and a pressure update per stage, and one field (p); the pressure statistics (`P`, `pp`) are then those of p itself |

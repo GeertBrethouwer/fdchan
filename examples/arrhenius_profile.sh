@@ -24,7 +24,8 @@
 #   NCU_SKIP    kernel launches skipped before Nsight Compute measures (default 0)
 #   NCU_COUNT   kernel launches measured by Nsight Compute (default 300)
 #   NCU_SET     Nsight Compute section set (default full; 'basic' is much faster)
-#   KERNELS     regular expression of the (demangled) kernel names for Nsight Compute (default: all)
+#   KERNELS     regular expression of the (demangled) kernel names for Nsight Compute (default: FDCHAN's and
+#               cuFFT's kernels; NCCL kernels cannot be measured, their replay needs the other ranks)
 #
 #SBATCH -J fdprof
 ##SBATCH -A naiss20XX-X-XX       # your project (or sbatch -A ...)
@@ -46,7 +47,7 @@ NCU_STEPS=${NCU_STEPS:-2}
 NCU_SKIP=${NCU_SKIP:-0}
 NCU_COUNT=${NCU_COUNT:-300}
 NCU_SET=${NCU_SET:-full}
-KERNELS=${KERNELS:-.}
+KERNELS=${KERNELS:-'k_pfor|k_ptranspose|k_rowsum|k_maxred|fft|kernel_wrapper|process_kernel'}
 
 # ---- environment as in examples/arrhenius_mpi.sh
 NNODES=${SLURM_JOB_NUM_NODES:-${SLURM_NNODES:-1}}
@@ -93,6 +94,7 @@ mkin() {   # mkin <dir> <nstep>
   { cat $RUN/$INPUT; echo; echo "! ---- arrhenius_profile.sh"
     echo "nstep = $2"; echo "data_dir = data"; echo "timing = 1"; echo "timing_sync = 1"
     echo "iout_restart = 0"; echo "iout_save_stats = 0"; echo "iout_stats = 0"; echo "iout_samples = 0"; echo "tout_samples = 0"
+    echo "final_restart = 0"
     [ -n "$RF" ] && case $RF in /*) echo "restart_file = $RF" ;; *) echo "restart_file = $RUN/$RF" ;; esac
   } > $1/input.txt
 }
@@ -103,7 +105,11 @@ cat > $OUT/rank0.sh << 'EOF'
 if [ "${SLURM_PROCID:-0}" = 0 ]; then exec $PROF "$@"; else exec "$@"; fi
 EOF
 chmod +x $OUT/rank0.sh
-runfd() { srun --mpi=pmix env $NCCL_TASK_ENV "$@" input.txt > run.log 2>&1; echo "  exit code $?; $PWD/run.log"; }
+runfd() {   # run, and note the exit code and the end of run.log in the summary if it failed
+  srun --mpi=pmix env $NCCL_TASK_ENV "$@" input.txt > run.log 2>&1; local rc=$?
+  echo "  exit code $rc; $PWD/run.log"
+  [ $rc -eq 0 ] || { echo; echo "!!!! $PWD: exit code $rc, end of run.log:"; tail -15 run.log; } >> $SUM
+}
 
 {
 echo "FDCHAN profile, job ${SLURM_JOB_ID:-}, $(date), $NNODES node(s), $NR ranks, nodes ${SLURM_JOB_NODELIST:-$(hostname)}"
@@ -135,9 +141,15 @@ if [ -n "$NSYS" ] && [ "$NSTEP_NSYS" -gt 0 ] 2>/dev/null; then
   grep -E '^ +time per step|min / median' data/timing_report.txt 2>/dev/null
   if [ -f rank0.nsys-rep ]; then
     : > stats.err
-    $NSYS stats -q -r cuda_gpu_kern_sum -f csv rank0.nsys-rep > kern.csv 2>>stats.err \
-      || $NSYS stats -q -r gpukernsum -f csv rank0.nsys-rep > kern.csv 2>>stats.err
-    python3 $FD/tools/kernel_groups.py kern.csv $NSTEP_NSYS || { echo "(kernel table failed)"; tail -5 stats.err; }
+    # the SQLite export has the full demangled kernel names (the issuing FDCHAN function, tools/kname.py)
+    $NSYS export --type sqlite -o rank0.sqlite rank0.nsys-rep > /dev/null 2>>stats.err
+    if [ -f rank0.sqlite ]; then
+      python3 $FD/tools/kernel_groups.py rank0.sqlite $NSTEP_NSYS 2>&1 || echo "(kernel table failed)"
+    else
+      $NSYS stats -q -r cuda_gpu_kern_sum -f csv rank0.nsys-rep > kern.csv 2>>stats.err \
+        || $NSYS stats -q -r gpukernsum -f csv rank0.nsys-rep > kern.csv 2>>stats.err
+      python3 $FD/tools/kernel_groups.py kern.csv $NSTEP_NSYS 2>&1 || { echo "(kernel table failed)"; tail -5 stats.err; }
+    fi
     K=$($NSYS stats -q -r cuda_gpu_mem_time_sum rank0.nsys-rep 2>>stats.err)
     [ -n "$K" ] || K=$($NSYS stats -q -r gpumemtimesum rank0.nsys-rep 2>>stats.err)
     echo; echo "$K" | head -20
@@ -145,11 +157,10 @@ if [ -n "$NSYS" ] && [ "$NSTEP_NSYS" -gt 0 ] 2>/dev/null; then
     echo "     (from the first kernel of Solver::nonlinear; includes the start-up step)"
     $NSYS stats -q -r cuda_gpu_trace -f csv rank0.nsys-rep > gputrace.csv 2>>stats.err \
       || $NSYS stats -q -r gputrace -f csv rank0.nsys-rep > gputrace.csv 2>>stats.err
-    python3 $FD/tools/nsys_gaps.py gputrace.csv 'nonlinear' || python3 $FD/tools/nsys_gaps.py gputrace.csv '.' \
+    python3 $FD/tools/nsys_gaps.py gputrace.csv 'nonlinear' 2>&1 || python3 $FD/tools/nsys_gaps.py gputrace.csv '.' 2>&1 \
       || { echo "(timeline analysis failed)"; tail -5 stats.err; }
     echo; echo "---- what rank 0 does on the host while its GPU is idle"
-    [ -f rank0.sqlite ] || $NSYS export --type sqlite -o rank0.sqlite rank0.nsys-rep > /dev/null 2>&1
-    python3 $FD/tools/nsys_idle.py rank0.sqlite 'nonlinear' 20 || python3 $FD/tools/nsys_idle.py rank0.sqlite '.' 20 \
+    python3 $FD/tools/nsys_idle.py rank0.sqlite 'nonlinear' 20 2>&1 || python3 $FD/tools/nsys_idle.py rank0.sqlite '.' 20 2>&1 \
       || echo "(idle analysis failed)"
     echo; echo "---- CUDA API calls of rank 0 (host time, e.g. waiting in cudaStreamSynchronize)"
     K=$($NSYS stats -q -r cuda_api_sum rank0.nsys-rep 2>>stats.err)
@@ -178,20 +189,22 @@ if [ -n "$NCU" ] && [ "$NCU_STEPS" -gt 0 ] 2>/dev/null; then
   export PROF="$NCU --set $NCU_SET --metrics $M --kernel-name-base demangled -k regex:$KERNELS -s $NCU_SKIP -c $NCU_COUNT --import-source no -f -o $OUT/ncu/rank0"
   runfd $OUT/rank0.sh $X
   # grid points per rank: nx * ny * nz / ranks
-  NPTS=$(awk '/^grid /{for(i=1;i<=NF;i++){if($i=="nx")nx=$(i+2);if($i=="ny")ny=$(i+2);if($i=="nz")nz=$(i+2)}; gsub(",","",nx);gsub(",","",ny);gsub(",","",nz); printf "%d\n", nx*ny*nz/'$NR'; exit}' run.log)
+  NPTS=$(cat run.log $OUT/timers/run.log 2>/dev/null | awk '/^grid /{for(i=1;i<=NF;i++){if($i=="nx")nx=$(i+2);if($i=="ny")ny=$(i+2);if($i=="nz")nz=$(i+2)}; gsub(",","",nx);gsub(",","",ny);gsub(",","",nz); printf "%d\n", nx*ny*nz/'$NR'; exit}')
   {
   echo; echo "==================== 3. kernels of rank 0 (Nsight Compute, ${NPTS:-?} grid points per rank) ===================="
   if [ -f rank0.ncu-rep ]; then
-    $NCU -i rank0.ncu-rep --page raw --csv --metrics $M > metrics.csv 2> metrics.err
-    python3 $FD/tools/ncu_summary.py metrics.csv $NPTS || { echo "(summary failed)"; head -5 metrics.err; }
-    $NCU -i rank0.ncu-rep --page raw --csv > raw_all.csv 2> raw_all.err
+    $NCU -i rank0.ncu-rep --print-kernel-base demangled --page raw --csv --metrics $M > metrics.csv 2> metrics.err
+    python3 $FD/tools/ncu_summary.py metrics.csv $NPTS 2>&1 || { echo "(summary failed)"; head -5 metrics.err; }
+    $NCU -i rank0.ncu-rep --print-kernel-base demangled --page raw --csv > raw_all.csv 2> raw_all.err
     echo; echo "---- warp stall reasons, instructions and loads per point (tools/ncu_stalls.py; first launch per kernel)"
-    python3 $FD/tools/ncu_stalls.py raw_all.csv "${STALL_KERNELS:-.}" $NPTS | head -400 || { echo "(failed)"; head -3 raw_all.err; }
+    python3 $FD/tools/ncu_stalls.py raw_all.csv "${STALL_KERNELS:-.}" $NPTS 2>&1 | head -400 || { echo "(failed)"; head -3 raw_all.err; }
     $NCU -i rank0.ncu-rep --page details > $OUT/ncu_details.txt 2>&1
   else
     echo "no report: see $OUT/ncu/run.log"
     grep -iE 'ERR_NVGPUCTRPERM|permission|==ERROR==|==WARNING==' run.log | sort -u | head -10
   fi
+  echo "Nsight Compute messages:"; grep -E '^==(PROF|ERROR|WARNING)==' run.log | grep -v 'Profiling "' | sort | uniq -c | head -10
+  echo "kernels profiled: $(grep -c '==PROF== Profiling' run.log)"
   } >> $SUM
 fi
 

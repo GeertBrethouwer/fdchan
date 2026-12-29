@@ -433,10 +433,12 @@ int main(int argc, char** argv) {
   g_timer.tic(tm_stats);
   save_stats();
   g_timer.toc(tm_stats);
-  g_timer.tic(tm_io);
-  write_restart(S, P.data_dir + "/restart.bin");
-  write_stats_state(P.data_dir + "/restart.bin");
-  g_timer.toc(tm_io);
+  if (P.final_restart) {
+    g_timer.tic(tm_io);
+    write_restart(S, P.data_dir + "/restart.bin");
+    write_stats_state(P.data_dir + "/restart.bin");
+    g_timer.toc(tm_io);
+  }
   if (root) {
     std::fclose(lg);
     std::printf("%ld steps in %.3f s: %.4e s per step, %.3e s per step and grid point (nx*ny*nz)\n", ns, tw,

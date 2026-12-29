@@ -8,7 +8,8 @@ kernels the functor ("pfor RhsPoint"). Other kernels (cuFFT, NCCL, ...) keep the
 """
 import re
 
-_TAG = re.compile(r'&fd::(?:\w+::)*?(\w+)::(\w+)\s*,\s*(\d+)u?')          # __nv_dl_tag<..., &fd::Solver::f, 3u>
+# __nv_dl_tag<..., &fd::Solver::f, 3u> (or '(unsigned int)3', and the function may have template arguments)
+_TAG = re.compile(r'&\s*fd::(?:\w+::)*?(\w+)::(\w+)\s*(?:<[^,]*>)?\s*,\s*(?:\(unsigned int\)|\(unsigned\))?\s*(\d+)u?')
 _LAM = re.compile(r'fd::(?:\w+::)*?(\w+)::(\w+)\([^()]*\)(?:\s*const)?::\{lambda\([^)]*\)#(\d+)\}')
 _FUN = re.compile(r'fd::(\w+(?:Point|Sub|Update|Op|Term)\w*)')            # functor structs (RhsPoint, ...)
 _BASE = re.compile(r'(?:void\s+)?(?:fd::)?([A-Za-z_]\w*)')
@@ -53,6 +54,8 @@ if __name__ == '__main__':  # self-test with name forms of nvcc and Nsight
          '&fd::Solver::project, 3u>, void (long), const fd::cplx *>>(long, T1)', 'pfor Solver::project #3'),
         ('void fd::k_pfor<fd::Solver::nonlinear()::{lambda(long)#2}>(long, T1)', 'pfor Solver::nonlinear #2'),
         ('void fd::k_pfor<fd::RhsPoint>(long, T1)', 'pfor RhsPoint'),
+        ('void fd::k_pfor<__nv_hdl_wrapper_t<false, false, false, __nv_dl_tag<void (fd::Solver::*)(double), '
+         '&fd::Solver::rhs, (unsigned int)2>, void (long)>>(long, T1)', 'pfor Solver::rhs #2'),
         ('regular_fft_factor<...>', 'regular_fft_factor'),
         ('ncclDevKernel_SendRecv(ncclDevKernelArgsStorage<4096>)', 'ncclDevKernel_SendRecv'),
     ]:
