@@ -32,6 +32,7 @@ struct Params {
   // time
   long nstep = 1000;
   double tmax = 1e30, wall_time_max = 1e30;
+  bool final_restart = true;  // write data_dir/restart.bin at the end of the run (false: e.g. profiling runs)
   bool fixed_dt = false;
   double dt = 1e-4, dt_max = 0.05, dt_growth = 1.1;
   double cfl = 1.2, cfl_visc = 2.0;
@@ -62,6 +63,7 @@ struct Params {
   bool timing_sync = true;   // timers wait for the GPU (exact attribution, a little overhead)
   std::string comm_backend;  // nccl | mpi: halo exchanges and all-to-alls; default nccl if built with NCCL=1
   bool overlap_scalars = false;  // scalars on their own GPU stream, at the same time as the pressure step
+  bool stream_priority = true;   // GPU streams with priorities: all-to-alls (p_chunks) > main > scalars (overlap_scalars)
   int p_chunks = 1;              // > 1: pipelined pressure step (all-to-alls of chunks overlapped with z-FFTs, solves)
   bool fuse_y = true;  // FDCHAN: y-derivatives formed inside the kernels that use them (one thread per line)
   // scalars (as HiCHAN's &scalars and &buoyancy; per-scalar values are comma- or space-separated lists, entries
@@ -142,7 +144,7 @@ struct Params {
     I("nx", nx); I("ny", ny); I("nz", nz); D("lx", lx); D("lz", lz); S("grid_type", grid_type);
     D("grid_alpha", grid_alpha); I("fd_order", fd_order); S("y_scheme", y_scheme); S("y_closure", y_closure); S("nl_form", nl_form); I("fd_order_z", fd_order_z); S("z_scheme", z_scheme); B("dealias", dealias);
     D("re", re); S("forcing", forcing); D("ubulk", ubulk); D("dpdx", dpdx);
-    L("nstep", nstep); D("tmax", tmax); D("wall_time_max", wall_time_max); B("fixed_dt", fixed_dt);
+    L("nstep", nstep); D("tmax", tmax); D("wall_time_max", wall_time_max); B("fixed_dt", fixed_dt); B("final_restart", final_restart);
     D("dt", dt); D("dt_max", dt_max); D("dt_growth", dt_growth); D("cfl", cfl); D("cfl_visc", cfl_visc); D("visc_theta", visc_theta); I("rk_stages", rk_stages);
     S("init_type", init_type); D("init_amp", init_amp); I("init_seed", init_seed); I("mode_kx", mode_kx);
     I("mode_kz", mode_kz); S("restart_file", restart_file); S("mode_file", mode_file); B("reset_time", reset_time);
@@ -150,7 +152,7 @@ struct Params {
     I("iout_save_stats", iout_save_stats); I("iout_restart", iout_restart); D("tstats_start", tstats_start); B("stats_restart", stats_restart);
     I("iout_samples", iout_samples); D("tout_samples", tout_samples); D("tsamples_start", tsamples_start);
     S("samples_dir", samples_dir);
-    I("mode_log_kx", mode_log_kx); I("mode_log_kz", mode_log_kz); B("timing", timing); B("timing_sync", timing_sync); B("fuse_y", fuse_y); B("overlap_scalars", overlap_scalars); I("p_chunks", p_chunks); S("comm_backend", comm_backend); I("nthreads", nthreads);
+    I("mode_log_kx", mode_log_kx); I("mode_log_kz", mode_log_kz); B("timing", timing); B("timing_sync", timing_sync); B("fuse_y", fuse_y); B("overlap_scalars", overlap_scalars); B("stream_priority", stream_priority); I("p_chunks", p_chunks); S("comm_backend", comm_backend); I("nthreads", nthreads);
     I("nscal", nscal);
     DL("pr", pr, NSMAX); DL("scal_theta", scal_theta, NSMAX); DL("sval_bot", sval_bot, NSMAX); DL("sval_top", sval_top, NSMAX);
     DL("ssrc_const", ssrc_const, NSMAX); DL("ssrc_u", ssrc_u, NSMAX); DL("ri", ri, NSMAX);

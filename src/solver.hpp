@@ -302,6 +302,17 @@ class Solver {
   DArray<idx> d_sdc, d_rdc;                              // per (c, r): send / receive block start (complex)
   std::vector<std::unique_ptr<ZFFT>> zfc;                // z-FFT plan per chunk
   std::vector<std::unique_ptr<Event>> evF, evB;
+  // timing = 1: timing events of the pipelined pressure step, two sets used in turn; a set is read at the next
+  // call that uses it (or before the timing report), when its work has long finished: no synchronisation
+  struct PipeProf {
+    std::unique_ptr<TEvent> beg, pack, dwait, end;  // main stream
+    std::vector<std::unique_ptr<TEvent>> w0, w1, un, zf, ls, zi, re;  // main stream, per chunk
+    std::vector<std::unique_ptr<TEvent>> f0, f1, b0, b1;              // communication stream, per chunk
+    bool pending = false;
+    long gen = 0;
+  };
+  PipeProf pprof[2];
+  int pprof_cur = 0;
   DArray<int> d_kxown, d_kxoff, d_zown, d_zoff;
   std::vector<int> a2a_sc, a2a_sd, a2a_rc, a2a_rd;  // all-to-all counts and displacements (in reals)
   DArray<idx> d_sd, d_rd;
@@ -390,7 +401,7 @@ class Solver {
     // overlap of the scalars with the pressure step
     ovs = P.overlap_scalars && nsc > 0;
     if (ovs) {
-      s_scal = new_stream();
+      s_scal = new_stream(P.stream_priority ? 0 : -1);
       g_comm.init_nccl2();
       T1s.alloc(nsp); T2s.alloc(nsp); hsend_s.alloc(3 * nh);
       if (zcomp) {
@@ -434,7 +445,7 @@ class Solver {
     for (int r = 0; r < nrank; ++r) mincnt = std::min(mincnt, kxst[size_t(r + 1)] - kxst[size_t(r)]);
     pch = std::max(1, std::min(P.p_chunks, mincnt));
     if (pch == 1) return;
-    s_comm = new_stream();
+    s_comm = new_stream(P.stream_priority ? 2 : -1);
     const int C = pch;
     auto cnt = [&](int r) { return kxst[size_t(r + 1)] - kxst[size_t(r)]; };
     auto cst = [&](int r, int c) { return block_start(cnt(r), C, c); };   // chunk start in r's kx-slab
@@ -473,6 +484,40 @@ class Solver {
       evF.emplace_back(new Event());
       evB.emplace_back(new Event());
     }
+    if (g_timer.on) {
+      for (PipeProf& q : pprof) {
+        q.beg.reset(new TEvent()); q.pack.reset(new TEvent()); q.dwait.reset(new TEvent()); q.end.reset(new TEvent());
+        for (auto* v : {&q.w0, &q.w1, &q.un, &q.zf, &q.ls, &q.zi, &q.re, &q.f0, &q.f1, &q.b0, &q.b1})
+          for (int c = 0; c < C; ++c) v->emplace_back(new TEvent());
+      }
+      g_timer.before_report = [this] { for (PipeProf& q : pprof) read_pipe_prof(q); };
+    }
+  }
+  // the times of a set of pipeline events into the timers (ms -> s)
+  void read_pipe_prof(PipeProf& q) {
+    if (!q.pending) return;
+    q.pending = false;
+    q.end->wait_done();
+    for (auto& e : q.b1) e->wait_done();
+    if (q.gen != g_timer.gen) return;  // issued before the time loop
+    auto ms = [](const std::unique_ptr<TEvent>& a, const std::unique_ptr<TEvent>& b) { return TEvent::ms(*a, *b); };
+    double pk = ms(q.beg, q.pack) + ms(q.dwait, q.end), zf = 0, lu = 0, wt = ms(q.re[size_t(pch - 1)], q.dwait), af = 0,
+           ab = 0;
+    for (size_t c = 0; c < size_t(pch); ++c) {
+      wt += ms(q.w0[c], q.w1[c]);
+      pk += ms(q.w1[c], q.un[c]) + ms(q.zi[c], q.re[c]);
+      zf += ms(q.un[c], q.zf[c]) + ms(q.ls[c], q.zi[c]);
+      lu += ms(q.zf[c], q.ls[c]);
+      af += ms(q.f0[c], q.f1[c]);
+      ab += ms(q.b0[c], q.b1[c]);
+    }
+    g_timer.add(tm_pp_total, 1e-3 * ms(q.beg, q.end));
+    g_timer.add(tm_pp_pack, 1e-3 * pk);
+    g_timer.add(tm_pp_zfft, 1e-3 * zf);
+    g_timer.add(tm_pp_lu, 1e-3 * lu);
+    g_timer.add(tm_pp_wait, 1e-3 * wt);
+    g_timer.add(tm_pp_a2af, 1e-3 * af);
+    g_timer.add(tm_pp_a2ab, 1e-3 * ab);
   }
 
   // the pipelined middle of project(): t1 (kx, z local, y) -> kx-slabs -> z-FFT, banded solves, inverse z-FFT ->
@@ -486,6 +531,18 @@ class Solver {
     const idx *sdc = d_sdc.p, *rdc = d_rdc.p;
     cplx *sb = sbuf.p, *rb = rbuf.p, *t2 = T2.p;
     real *sbr = reinterpret_cast<real*>(sb), *rbr = reinterpret_cast<real*>(rb);
+    // timing events (timing = 1; not while the work of another stream is issued)
+    PipeProf* q = nullptr;
+    if (g_timer.on && !g_timer.paused && pprof[0].beg) {
+      q = &pprof[pprof_cur];
+      pprof_cur ^= 1;
+      read_pipe_prof(*q);  // the previous use of this set
+      q->pending = true;
+      q->gen = g_timer.gen;
+    }
+    auto mark = [&](std::unique_ptr<TEvent>& e) { if (q) e->record(); };
+    auto markc = [&](std::vector<std::unique_ptr<TEvent>>& v, int c) { if (q) v[size_t(c)]->record(); };
+    if (q) mark(q->beg);
     ptranspose(ny, nz_, nkx_,
         [=] HD(idx j, int k, int i) -> cplx { return t1[(j * nz_ + k) * nkx_ + i]; },
         [=] HD(idx j, int k, int i, cplx val) {
@@ -494,18 +551,23 @@ class Solver {
           sb[sdc[b] + (j * ncc[b] + kxco[i]) * nz_ + k] = val;
         });
     ev_pack.record();
+    if (q) mark(q->pack);
     {
       OnStream os(s_comm);
       ev_pack.wait();
       for (int c = 0; c < C; ++c) {
+        if (q) markc(q->f0, c);
         g_comm.alltoallv(sbr, c_sc[size_t(c)], c_sd[size_t(c)], rbr, c_rc[size_t(c)], c_rd[size_t(c)]);
+        if (q) markc(q->f1, c);
         evF[size_t(c)]->record();
       }
     }
     for (int c = 0; c < C; ++c) {
       const int i0 = kc0[size_t(c)], ncl = kc0[size_t(c + 1)] - i0;
       const idx rbase = idx(c) * nr;
+      if (q) markc(q->w0, c);
       evF[size_t(c)]->wait();
+      if (q) markc(q->w1, c);
       // chunk c into T2 as (i, j, k global)
       pfor(idx(ncl) * ny_ * nzg_, [=] HD(idx m) {
         const int kg = int(m % nzg_);
@@ -514,10 +576,14 @@ class Solver {
         const int s = zown[kg];
         t2[(idx(i0 + ic) * ny_ + j) * nzg_ + kg] = rb[rdc[rbase + s] + (idx(j) * ncl + ic) * nzr[s] + zoff[kg]];
       });
+      if (q) markc(q->un, c);
       cplx* tc = t2 + idx(i0) * ny_ * nzg_;
       zfc[size_t(c)]->exec_untimed(tc, -1);
+      if (q) markc(q->zf, c);
       solve_columns(idx(i0) * ntz, idx(i0 + ncl) * ntz, true);
+      if (q) markc(q->ls, c);
       zfc[size_t(c)]->exec_untimed(tc, +1);
+      if (q) markc(q->zi, c);
       pfor(idx(ncl) * ny_ * nzg_, [=] HD(idx m) {
         const int kg = int(m % nzg_);
         const idx r = m / nzg_;
@@ -525,13 +591,17 @@ class Solver {
         const int s = zown[kg];
         rb[rdc[rbase + s] + (idx(j) * ncl + ic) * nzr[s] + zoff[kg]] = t2[(idx(i0 + ic) * ny_ + j) * nzg_ + kg];
       });
+      if (q) markc(q->re, c);
       evB[size_t(c)]->record();
       OnStream os(s_comm);
       evB[size_t(c)]->wait();
+      if (q) markc(q->b0, c);
       g_comm.alltoallv(rbr, c_rc[size_t(c)], c_rd[size_t(c)], sbr, c_sc[size_t(c)], c_sd[size_t(c)]);
+      if (q) markc(q->b1, c);
       if (c == C - 1) ev_done.record();
     }
     ev_done.wait();
+    if (q) mark(q->dwait);
     ptranspose(ny, nkx_, nz_,
         [=] HD(idx j, int i, int k) -> cplx {
           const int r = own[i], c = kxch[i];
@@ -539,6 +609,7 @@ class Solver {
           return sb[sdc[b] + (j * ncc[b] + kxco[i]) * nz_ + k];
         },
         [=] HD(idx j, int i, int k, cplx val) { t1[(j * nz_ + k) * nkx_ + i] = val; });
+    if (q) mark(q->end);
   }
 
   // ---------------------------------------------------------------- set-up
@@ -976,6 +1047,11 @@ class Solver {
       std::printf("overlap   %s%s%s; +%.1f MB for the scalar arrays (plus the z-FFT plans of the chunks)\n",
                   ovs ? "scalars on their own stream" : "", ovs && pch > 1 ? ", " : "",
                   pch > 1 ? ("pressure step in " + std::to_string(pch) + " chunks").c_str() : "", ex);
+    if ((ovs || pch > 1) && stream_prio_levels() > 1)
+      std::printf("overlap   stream priorities %s (stream_priority = %d; the device has %d levels)\n",
+                  !P.stream_priority ? "off, all streams equal"
+                  : ovs && pch > 1 ? "all-to-alls > main > scalars" : pch > 1 ? "all-to-alls > main" : "main > scalars",
+                  int(P.stream_priority), stream_prio_levels());
     } else if (P.p_chunks > 1) {
       std::printf("overlap   p_chunks = %d: not used (fewer kx per rank than chunks would need; at least 2)\n", P.p_chunks);
     }
@@ -1800,7 +1876,7 @@ class Solver {
     });
     g_timer.toc(tm_p_rhs);
     if (pch > 1) {
-      pressure_pipe(t1);  // chunks; the parts are not timed separately (they overlap)
+      pressure_pipe(t1);  // chunks; its parts are timed with events on the streams (they overlap)
     } else {
       // (kx, z local, y) -> (z global, kx local, y): all-to-all to the kx-slabs
       transpose_to_kx(t1, t2);

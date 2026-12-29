@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +30,9 @@
 #define gpuMemcpyDeviceToDevice cudaMemcpyDeviceToDevice
 #define gpuStreamSynchronize cudaStreamSynchronize
 #define gpuStreamCreate cudaStreamCreate
+#define gpuStreamCreateWithPriority cudaStreamCreateWithPriority
+#define gpuStreamDefault cudaStreamDefault
+#define gpuDeviceGetStreamPriorityRange cudaDeviceGetStreamPriorityRange
 #define gpuGetLastError cudaGetLastError
 #define gpuGetErrorString cudaGetErrorString
 #define gpuSuccess cudaSuccess
@@ -39,6 +43,9 @@
 #define gpuEventRecord cudaEventRecord
 #define gpuEventDestroy cudaEventDestroy
 #define gpuStreamWaitEvent cudaStreamWaitEvent
+#define gpuEventCreate cudaEventCreate
+#define gpuEventElapsedTime cudaEventElapsedTime
+#define gpuEventSynchronize cudaEventSynchronize
 #elif defined(FD_HIP)
 #include <hip/hip_runtime.h>
 #define FD_GPU 1
@@ -53,6 +60,9 @@
 #define gpuMemcpyDeviceToDevice hipMemcpyDeviceToDevice
 #define gpuStreamSynchronize hipStreamSynchronize
 #define gpuStreamCreate hipStreamCreate
+#define gpuStreamCreateWithPriority hipStreamCreateWithPriority
+#define gpuStreamDefault hipStreamDefault
+#define gpuDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
 #define gpuGetLastError hipGetLastError
 #define gpuGetErrorString hipGetErrorString
 #define gpuSuccess hipSuccess
@@ -63,6 +73,9 @@
 #define gpuEventRecord hipEventRecord
 #define gpuEventDestroy hipEventDestroy
 #define gpuStreamWaitEvent hipStreamWaitEvent
+#define gpuEventCreate hipEventCreate
+#define gpuEventElapsedTime hipEventElapsedTime
+#define gpuEventSynchronize hipEventSynchronize
 #else
 #define HD
 #include <atomic>
@@ -161,12 +174,56 @@ struct Event {
   Event(const Event&) = delete;
   Event& operator=(const Event&) = delete;
 };
-inline stream_t new_stream() {
+// event with timing (timing = 1: the parts of the pipelined pressure step, measured on the GPU streams without
+// synchronisation); on the CPU a host time stamp (the work is then synchronous)
+struct TEvent {
+#ifdef FD_GPU
+  gpuEvent_t e{};
+  TEvent() { gpu_check(gpuEventCreate(&e), "timing event"); }
+  ~TEvent() { gpuEventDestroy(e); }
+  void record() { gpu_check(gpuEventRecord(e, g_stream), "timing event record"); }
+  void wait_done() { gpu_check(gpuEventSynchronize(e), "timing event sync"); }
+  static double ms(const TEvent& a, const TEvent& b) {
+    float t = 0;
+    gpu_check(gpuEventElapsedTime(&t, a.e, b.e), "event elapsed time");
+    return double(t);
+  }
+#else
+  double t = 0;
+  TEvent() {}
+  void record() { t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+  void wait_done() {}
+  static double ms(const TEvent& a, const TEvent& b) { return 1000 * (b.t - a.t); }
+#endif
+  TEvent(const TEvent&) = delete;
+  TEvent& operator=(const TEvent&) = delete;
+};
+// Stream priorities (input stream_priority): level 0 low, 1 middle, 2 high; < 0 the default priority (which is the
+// lowest). The GPU starts the waiting thread blocks of higher-priority streams first; it does not divide the memory
+// bandwidth. Number of priority levels of the device (1: no priorities, e.g. the CPU build):
+inline int stream_prio_levels() {
+#ifdef FD_GPU
+  int least = 0, greatest = 0;
+  if (gpuDeviceGetStreamPriorityRange(&least, &greatest) != gpuSuccess) return 1;
+  return least - greatest + 1;
+#else
+  return 1;
+#endif
+}
+inline stream_t new_stream(int level = -1) {
 #ifdef FD_GPU
   stream_t s;
-  gpu_check(gpuStreamCreate(&s), "stream");
+  int least = 0, greatest = 0;
+  if (level >= 0 && gpuDeviceGetStreamPriorityRange(&least, &greatest) == gpuSuccess && least != greatest) {
+    // greatest is the numerically lowest value; the middle level halfway
+    const int p = level >= 2 ? greatest : level == 1 ? least + (greatest - least) / 2 : least;
+    gpu_check(gpuStreamCreateWithPriority(&s, gpuStreamDefault, p), "stream");
+  } else {
+    gpu_check(gpuStreamCreate(&s), "stream");
+  }
   return s;
 #else
+  (void)level;
   return 0;
 #endif
 }

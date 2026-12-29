@@ -179,7 +179,8 @@ int main(int argc, char** argv) {
     hipSetDevice(local % std::max(ndev, 1));
 #endif
   }
-  gpu_check(gpuStreamCreate(&g_stream), "stream");
+  // stream_priority: the main stream in the middle, above the scalar stream and below the all-to-alls (solver.hpp)
+  g_stream = new_stream(P.stream_priority ? 1 : -1);
   if (P.comm_backend.empty()) P.comm_backend = Comm::nccl_built() ? "nccl" : "mpi";
   g_comm.init_nccl(P.comm_backend == "nccl");
   if (root)
@@ -433,10 +434,12 @@ int main(int argc, char** argv) {
   g_timer.tic(tm_stats);
   save_stats();
   g_timer.toc(tm_stats);
-  g_timer.tic(tm_io);
-  write_restart(S, P.data_dir + "/restart.bin");
-  write_stats_state(P.data_dir + "/restart.bin");
-  g_timer.toc(tm_io);
+  if (P.final_restart) {
+    g_timer.tic(tm_io);
+    write_restart(S, P.data_dir + "/restart.bin");
+    write_stats_state(P.data_dir + "/restart.bin");
+    g_timer.toc(tm_io);
+  }
   if (root) {
     std::fclose(lg);
     std::printf("%ld steps in %.3f s: %.4e s per step, %.3e s per step and grid point (nx*ny*nz)\n", ns, tw,

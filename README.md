@@ -100,6 +100,7 @@ The input is a text file with `key = value` lines (`!` or `#` start a comment); 
 | `re` | 2800 | U h/ν |
 | `forcing`, `ubulk`, `dpdx` | cfr, 1, 0 | `cfr` keeps the bulk velocity at `ubulk`; `cpg` applies −dp/dx = `dpdx` |
 | `nstep`, `tmax`, `wall_time_max` | 1000, ∞, ∞ | stop criteria (steps of this run, simulation time, seconds) |
+| `final_restart` | true | write `restart.bin` at the end of the run (`false` for test and profiling runs) |
 | `fixed_dt`, `dt`, `dt_max`, `dt_growth` | false, 1e-4, 0.05, 1.1 | fixed or adaptive time step |
 | `cfl`, `cfl_visc` | 1.2, 2.0 | RK3 limits (< √3 advective, < 2.51 diffusive) |
 | `visc_theta` | 0 | θ of the viscous term in x and y: 0 explicit; 0.5 Crank–Nicolson (recommended), 1 implicit Euler (first order). With θ ≥ 0.5 the viscous limit of Δt keeps only the explicit z-part (ν λ_z), so near-wall refinement in y (high Schmidt or Prandtl numbers, low Re) no longer limits Δt; `cfl_visc` then limits only z (and x, y for θ < 0.5). Costs one banded y-solve per velocity component, ∇p and a pressure update per stage, and one field (p); the pressure statistics (`P`, `pp`) are then those of p itself |
@@ -114,6 +115,7 @@ The input is a text file with `key = value` lines (`!` or `#` start a comment); 
 | `timing`, `timing_sync` | false, true | timers as in HiCHAN: `timing_report.txt` and `timing_steps.dat` (see Output). `timing_sync` makes every timer wait for the GPU (exact attribution of the time to the parts) |
 | `comm_backend` | nccl (NCCL=1 builds), else mpi | `nccl` or `mpi` for the halo exchanges and all-to-alls; `mpi` needs a CUDA-aware MPI |
 | `overlap_scalars` | false | the scalars (their nonlinear terms and implicit update) on their own GPU stream, at the same time as the pressure step, whose time is mostly the all-to-alls. Own scratch arrays (2 fields, 4 with compact z) and NCCL communicator. Same results to the last bit (CPU test; on the GPU: `examples/arrhenius_overlap_test.sh`) |
+| `stream_priority` | true | with `overlap_scalars` or `p_chunks > 1` on the GPU: the stream of the all-to-alls (and their NCCL kernels) gets the highest priority, the main stream the middle one, the scalar stream the lowest, so the transposes are not delayed by the scalar kernels (the GPU starts the waiting thread blocks of a higher-priority stream first). `false`: all streams equal, as before. Same results |
 | `p_chunks` | 1 | > 1: pipelined pressure step. The local kx of the kx-slab are split into this many chunks; the all-to-all of each chunk runs on its own stream while the z-FFTs and banded solves of the previous chunk are computed, and the chunks go back while the next one is solved. Try 4; the parts of the pressure step are then not timed separately. Same results (to round-off in the z-FFTs on the GPU) |
 | `fuse_y` | true | form the y-derivatives inside the kernels that use them (one thread per y-line, no derivative arrays written and read back; as x3d2's fused transport kernels). `false`: separate derivative and pointwise kernels. Same results to the last bit |
 | `nthreads` | all cores | CPU build only (threads per rank) |
@@ -138,6 +140,23 @@ Scalars (HiCHAN's `&scalars` and `&buoyancy` items; lists are comma or space sep
 `python3 tools/plus_units.py data/stats.dat [RE] [data/log.dat t_start]`: u_τ, Re_τ, centreline U⁺ and
 the peaks of the rms and shear-stress profiles in wall units (FDCHAN or HiCHAN `stats.dat`). RE is `re` of the run;
 without it, it is read from the run's input file (`input.txt` or `*.nml` next to `stats.dat` or one directory up).
+
+Profiling on Arrhenius: `examples/arrhenius_profile.sh`, submitted from a run directory with the production
+number of nodes (`sbatch -A <project> -N 2 $HOME/fdchan/examples/arrhenius_profile.sh`), runs the case for a few
+steps (1) without profiler (the timers, with the parts of the pipelined pressure step), (2) under Nsight Systems
+and (3) under Nsight Compute, both on rank 0 only, and writes `profile_<jobid>/profile_summary.txt`; the run
+directory is not changed. Its tools, adapted from stag4dns, also work on their own:
+
+| tool | input | gives |
+|---|---|---|
+| `tools/kernel_groups.py` | `nsys stats -r cuda_gpu_kern_sum -f csv` | GPU kernel time per FDCHAN function and per kernel |
+| `tools/nsys_gaps.py` | `nsys stats -r cuda_gpu_trace -f csv` | GPU idle time, overlap of the streams, idle gaps by neighbouring kernels, what the NCCL kernels follow |
+| `tools/nsys_idle.py` | `nsys export --type sqlite` | what the host does (CUDA API calls) while the GPU is idle |
+| `tools/ncu_summary.py` | `ncu --page raw --csv --metrics ...` | per kernel: time, DRAM traffic (words per grid point), bandwidth, % of peaks, registers, occupancy, cache hit rates, coalescing, spills |
+| `tools/ncu_stalls.py` | `ncu --page raw --csv` (full set) | warp stall reasons, instructions and loads per grid point |
+
+Most kernels are one template (`k_pfor`) with a lambda; `tools/kname.py` names them after the function in which
+the lambda is written (`pfor Solver::project #3`), from the demangled name.
 
 ## Output
 
@@ -177,7 +196,12 @@ so the same tools read both.
     the communication. For each part it gives the number of calls, the min/mean/max over the MPI ranks (load
     imbalance), the percentage of the time loop and the time per step. It also gives the distribution of the
     time per step (min/median/mean/max), the number of steps slower than 2× the median, and the 10 slowest steps
-    with their breakdown.
+    with their breakdown. With `p_chunks > 1` the parts of the pipelined pressure step overlap, so they are not
+    timed with the wall clock (that would remove the overlap) but with timing events on the GPU streams, read a
+    step later without any synchronisation. An extra block gives the time of the main stream (packing and
+    transposes, z-FFTs, banded LU solves, waiting for the all-to-alls), the time of the all-to-alls on the
+    communication stream (to the kx-slabs and back), and how much of the all-to-all time is hidden behind the
+    computation. These times are part of "rest of the pressure" in the table above. On the CPU nothing overlaps.
   * `timing_steps.dat`: one line per time step. Columns: step, t, Δt, the wall-clock time of the step (slowest
     rank, fastest rank, mean), and the time of the step spent in the nonlinear terms, pressure, all-to-alls, halo
     exchanges and output (max over the ranks).
@@ -196,6 +220,7 @@ so the same tools read both.
 | `examples/turb_scalars` | `turb_coarse` with two scalars: a weakly stably stratified one (Ri = 0.05, D/D) and a passive one with a Neumann wall and sources, skew form |
 | `examples/retau180` | Re_τ = 180 in HiCHAN's box (4π × 4π/3), for a GPU |
 | `examples/arrhenius_bench.sh` | time per step of FDCHAN and HiCHAN on one Arrhenius GH200 |
+| `examples/arrhenius_profile.sh` | timers, Nsight Systems and Nsight Compute profile of a run directory (see Tools) |
 
 ## Tests
 
