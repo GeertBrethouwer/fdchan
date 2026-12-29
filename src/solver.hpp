@@ -401,7 +401,7 @@ class Solver {
     // overlap of the scalars with the pressure step
     ovs = P.overlap_scalars && nsc > 0;
     if (ovs) {
-      s_scal = new_stream();
+      s_scal = new_stream(P.stream_priority ? 0 : -1);
       g_comm.init_nccl2();
       T1s.alloc(nsp); T2s.alloc(nsp); hsend_s.alloc(3 * nh);
       if (zcomp) {
@@ -445,7 +445,7 @@ class Solver {
     for (int r = 0; r < nrank; ++r) mincnt = std::min(mincnt, kxst[size_t(r + 1)] - kxst[size_t(r)]);
     pch = std::max(1, std::min(P.p_chunks, mincnt));
     if (pch == 1) return;
-    s_comm = new_stream();
+    s_comm = new_stream(P.stream_priority ? 2 : -1);
     const int C = pch;
     auto cnt = [&](int r) { return kxst[size_t(r + 1)] - kxst[size_t(r)]; };
     auto cst = [&](int r, int c) { return block_start(cnt(r), C, c); };   // chunk start in r's kx-slab
@@ -1047,6 +1047,11 @@ class Solver {
       std::printf("overlap   %s%s%s; +%.1f MB for the scalar arrays (plus the z-FFT plans of the chunks)\n",
                   ovs ? "scalars on their own stream" : "", ovs && pch > 1 ? ", " : "",
                   pch > 1 ? ("pressure step in " + std::to_string(pch) + " chunks").c_str() : "", ex);
+    if ((ovs || pch > 1) && stream_prio_levels() > 1)
+      std::printf("overlap   stream priorities %s (stream_priority = %d; the device has %d levels)\n",
+                  !P.stream_priority ? "off, all streams equal"
+                  : ovs && pch > 1 ? "all-to-alls > main > scalars" : pch > 1 ? "all-to-alls > main" : "main > scalars",
+                  int(P.stream_priority), stream_prio_levels());
     } else if (P.p_chunks > 1) {
       std::printf("overlap   p_chunks = %d: not used (fewer kx per rank than chunks would need; at least 2)\n", P.p_chunks);
     }

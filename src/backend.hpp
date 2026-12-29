@@ -30,6 +30,9 @@
 #define gpuMemcpyDeviceToDevice cudaMemcpyDeviceToDevice
 #define gpuStreamSynchronize cudaStreamSynchronize
 #define gpuStreamCreate cudaStreamCreate
+#define gpuStreamCreateWithPriority cudaStreamCreateWithPriority
+#define gpuStreamDefault cudaStreamDefault
+#define gpuDeviceGetStreamPriorityRange cudaDeviceGetStreamPriorityRange
 #define gpuGetLastError cudaGetLastError
 #define gpuGetErrorString cudaGetErrorString
 #define gpuSuccess cudaSuccess
@@ -57,6 +60,9 @@
 #define gpuMemcpyDeviceToDevice hipMemcpyDeviceToDevice
 #define gpuStreamSynchronize hipStreamSynchronize
 #define gpuStreamCreate hipStreamCreate
+#define gpuStreamCreateWithPriority hipStreamCreateWithPriority
+#define gpuStreamDefault hipStreamDefault
+#define gpuDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
 #define gpuGetLastError hipGetLastError
 #define gpuGetErrorString hipGetErrorString
 #define gpuSuccess hipSuccess
@@ -192,12 +198,32 @@ struct TEvent {
   TEvent(const TEvent&) = delete;
   TEvent& operator=(const TEvent&) = delete;
 };
-inline stream_t new_stream() {
+// Stream priorities (input stream_priority): level 0 low, 1 middle, 2 high; < 0 the default priority (which is the
+// lowest). The GPU starts the waiting thread blocks of higher-priority streams first; it does not divide the memory
+// bandwidth. Number of priority levels of the device (1: no priorities, e.g. the CPU build):
+inline int stream_prio_levels() {
+#ifdef FD_GPU
+  int least = 0, greatest = 0;
+  if (gpuDeviceGetStreamPriorityRange(&least, &greatest) != gpuSuccess) return 1;
+  return least - greatest + 1;
+#else
+  return 1;
+#endif
+}
+inline stream_t new_stream(int level = -1) {
 #ifdef FD_GPU
   stream_t s;
-  gpu_check(gpuStreamCreate(&s), "stream");
+  int least = 0, greatest = 0;
+  if (level >= 0 && gpuDeviceGetStreamPriorityRange(&least, &greatest) == gpuSuccess && least != greatest) {
+    // greatest is the numerically lowest value; the middle level halfway
+    const int p = level >= 2 ? greatest : level == 1 ? least + (greatest - least) / 2 : least;
+    gpu_check(gpuStreamCreateWithPriority(&s, gpuStreamDefault, p), "stream");
+  } else {
+    gpu_check(gpuStreamCreate(&s), "stream");
+  }
   return s;
 #else
+  (void)level;
   return 0;
 #endif
 }

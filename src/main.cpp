@@ -179,7 +179,8 @@ int main(int argc, char** argv) {
     hipSetDevice(local % std::max(ndev, 1));
 #endif
   }
-  gpu_check(gpuStreamCreate(&g_stream), "stream");
+  // stream_priority: the main stream in the middle, above the scalar stream and below the all-to-alls (solver.hpp)
+  g_stream = new_stream(P.stream_priority ? 1 : -1);
   if (P.comm_backend.empty()) P.comm_backend = Comm::nccl_built() ? "nccl" : "mpi";
   g_comm.init_nccl(P.comm_backend == "nccl");
   if (root)
