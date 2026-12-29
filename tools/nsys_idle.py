@@ -19,7 +19,7 @@ import sqlite3
 import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from kname import kname  # noqa: E402
+from kname import kname as fd_kname  # noqa: E402
 from collections import defaultdict
 
 
@@ -78,7 +78,7 @@ def main():
         c = columns(db, 'CUPTI_ACTIVITY_KIND_KERNEL')
         nm = 'demangledName' if 'demangledName' in c else 'shortName'
         for s, e, n in db.execute(f'select start, end, {nm} from CUPTI_ACTIVITY_KIND_KERNEL'):
-            gpu.append((s, e, kname(str(sval(n, S)))))
+            gpu.append((s, e, fd_kname(str(sval(n, S)))))
     for t, lab in (('CUPTI_ACTIVITY_KIND_MEMCPY', 'memcpy'), ('CUPTI_ACTIVITY_KIND_MEMSET', 'memset')):
         if t in T:
             for s, e in db.execute(f'select start, end from {t}'):

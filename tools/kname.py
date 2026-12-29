@@ -11,6 +11,7 @@ import re
 # __nv_dl_tag<..., &fd::Solver::f, 3u> (or '(unsigned int)3', and the function may have template arguments)
 _TAG = re.compile(r'&\s*fd::(?:\w+::)*?(\w+)::(\w+)\s*(?:<[^,]*>)?\s*,\s*(?:\(unsigned int\)|\(unsigned\))?\s*(\d+)u?')
 _LAM = re.compile(r'fd::(?:\w+::)*?(\w+)::(\w+)\([^()]*\)(?:\s*const)?::\{lambda\([^)]*\)#(\d+)\}')
+_EDG = re.compile(r'fd::(?:\w+::)*?(\w+)::(\w+)\([^()]*\)(?:\s*const)?::\[lambda\([^()]*\)\s*\(instance (\d+)\)\]')
 _FUN = re.compile(r'fd::(\w+(?:Point|Sub|Update|Op|Term)\w*)')            # functor structs (RhsPoint, ...)
 _BASE = re.compile(r'(?:void\s+)?(?:fd::)?([A-Za-z_]\w*)')
 
@@ -23,7 +24,7 @@ def kname(name, width=60):
         base = base[2:]
     elif base in ('void',):
         base = n
-    tags = _TAG.findall(n) or _LAM.findall(n)
+    tags = _TAG.findall(n) or _LAM.findall(n) or _EDG.findall(n)
     if tags:
         cls, fun, num = tags[0]                     # the outermost lambda: where the kernel was issued
         s = f'{base} {cls}::{fun} #{num}'
@@ -38,7 +39,7 @@ def kname(name, width=60):
 def function(name):
     """the fdchan function that issued the kernel (Solver::project, ...), or the kernel's base name"""
     n = name.strip()
-    tags = _TAG.findall(n) or _LAM.findall(n)
+    tags = _TAG.findall(n) or _LAM.findall(n) or _EDG.findall(n)
     if tags:
         return f'{tags[0][0]}::{tags[0][1]}'
     f = _FUN.search(n)
@@ -56,6 +57,10 @@ if __name__ == '__main__':  # self-test with name forms of nvcc and Nsight
         ('void fd::k_pfor<fd::RhsPoint>(long, T1)', 'pfor RhsPoint'),
         ('void fd::k_pfor<__nv_hdl_wrapper_t<false, false, false, __nv_dl_tag<void (fd::Solver::*)(double), '
          '&fd::Solver::rhs, (unsigned int)2>, void (long)>>(long, T1)', 'pfor Solver::rhs #2'),
+        ('void fd::k_pfor<fd::Solver::halo(const fd::cplx *, long long, fd::cplx *)::[lambda(long long) '
+         '(instance 1)]>(long long, T1)', 'pfor Solver::halo #1'),
+        ('void fd::k_pfor<fd::Solver::project_current()::[lambda(long long) (instance 2)]>(long long, T1)',
+         'pfor Solver::project_current #2'),
         ('regular_fft_factor<...>', 'regular_fft_factor'),
         ('ncclDevKernel_SendRecv(ncclDevKernelArgsStorage<4096>)', 'ncclDevKernel_SendRecv'),
     ]:

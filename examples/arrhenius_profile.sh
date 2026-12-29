@@ -20,10 +20,12 @@
 #   INPUT       input file in the run directory (default input.txt)
 #   NSTEP_TR    time steps of the run without profiler (default 20; 0 = skip section 1)
 #   NSTEP_NSYS  time steps of the Nsight Systems run (default 10; 0 = skip section 2)
-#   NCU_STEPS   time steps of the Nsight Compute run (default 2; 0 = skip section 3)
-#   NCU_SKIP    kernel launches skipped before Nsight Compute measures (default 0)
-#   NCU_COUNT   kernel launches measured by Nsight Compute (default 300)
-#   NCU_SET     Nsight Compute section set (default full; 'basic' is much faster)
+#   NCU_STEPS   time steps of the Nsight Compute run (default 3; 0 = skip section 3)
+#   NCU_SKIP    matching kernel launches skipped before Nsight Compute measures (default 600: the start-up and
+#               the first time step; one time step has about 470 of them)
+#   NCU_COUNT   kernel launches measured by Nsight Compute (default 150: about one RK stage)
+#   NCU_SET     Nsight Compute sections (default: speed of light, memory, occupancy, launch, warp states and
+#               instructions; 'full' takes much longer: every kernel is replayed for each pass)
 #   EXTRA       input items added to all profile runs, lines separated by ';' (e.g. EXTRA='overlap_scalars = 0')
 #   KERNELS     regular expression of the (demangled) kernel names for Nsight Compute (default: FDCHAN's and
 #               cuFFT's kernels; NCCL kernels cannot be measured, their replay needs the other ranks)
@@ -35,7 +37,7 @@
 #SBATCH --ntasks-per-node=4
 #SBATCH --gpus-per-node=4
 #SBATCH --cpus-per-task=72
-#SBATCH -t 01:00:00
+#SBATCH -t 01:30:00
 
 module load GPU/buildenv-nvhpc/25.9-cu13.0
 
@@ -44,10 +46,10 @@ EXE=${EXE:-$FD/build/fdchan_gpu_mpi}
 INPUT=${INPUT:-input.txt}
 NSTEP_TR=${NSTEP_TR:-20}
 NSTEP_NSYS=${NSTEP_NSYS:-10}
-NCU_STEPS=${NCU_STEPS:-2}
-NCU_SKIP=${NCU_SKIP:-0}
-NCU_COUNT=${NCU_COUNT:-300}
-NCU_SET=${NCU_SET:-full}
+NCU_STEPS=${NCU_STEPS:-3}
+NCU_SKIP=${NCU_SKIP:-600}
+NCU_COUNT=${NCU_COUNT:-150}
+NCU_SET=${NCU_SET:-}
 KERNELS=${KERNELS:-'k_pfor|k_ptranspose|k_rowsum|k_maxred|fft|kernel_wrapper|process_kernel'}
 
 # ---- environment as in examples/arrhenius_mpi.sh
@@ -148,25 +150,25 @@ if [ -n "$NSYS" ] && [ "$NSTEP_NSYS" -gt 0 ] 2>/dev/null; then
     if [ -f rank0.sqlite ]; then
       python3 $FD/tools/kernel_groups.py rank0.sqlite $NSTEP_NSYS 2>&1 || echo "(kernel table failed)"
     else
-      $NSYS stats -q -r cuda_gpu_kern_sum -f csv rank0.nsys-rep > kern.csv 2>>stats.err \
-        || $NSYS stats -q -r gpukernsum -f csv rank0.nsys-rep > kern.csv 2>>stats.err
+      $NSYS stats -q --force-export=true -r cuda_gpu_kern_sum -f csv rank0.nsys-rep > kern.csv 2>>stats.err \
+        || $NSYS stats -q --force-export=true -r gpukernsum -f csv rank0.nsys-rep > kern.csv 2>>stats.err
       python3 $FD/tools/kernel_groups.py kern.csv $NSTEP_NSYS 2>&1 || { echo "(kernel table failed)"; tail -5 stats.err; }
     fi
-    K=$($NSYS stats -q -r cuda_gpu_mem_time_sum rank0.nsys-rep 2>>stats.err)
-    [ -n "$K" ] || K=$($NSYS stats -q -r gpumemtimesum rank0.nsys-rep 2>>stats.err)
+    K=$($NSYS stats -q --force-export=true -r cuda_gpu_mem_time_sum rank0.nsys-rep 2>>stats.err)
+    [ -n "$K" ] || K=$($NSYS stats -q --force-export=true -r gpumemtimesum rank0.nsys-rep 2>>stats.err)
     echo; echo "$K" | head -20
     echo; echo "---- GPU timeline of rank 0: idle time, overlap of streams, what the NCCL kernels follow"
     echo "     (from the first kernel of Solver::nonlinear; includes the start-up step)"
-    $NSYS stats -q -r cuda_gpu_trace -f csv rank0.nsys-rep > gputrace.csv 2>>stats.err \
-      || $NSYS stats -q -r gputrace -f csv rank0.nsys-rep > gputrace.csv 2>>stats.err
+    $NSYS stats -q --force-export=true -r cuda_gpu_trace -f csv rank0.nsys-rep > gputrace.csv 2>>stats.err \
+      || $NSYS stats -q --force-export=true -r gputrace -f csv rank0.nsys-rep > gputrace.csv 2>>stats.err
     python3 $FD/tools/nsys_gaps.py gputrace.csv 'nonlinear' 2>&1 || python3 $FD/tools/nsys_gaps.py gputrace.csv '.' 2>&1 \
       || { echo "(timeline analysis failed)"; tail -5 stats.err; }
     echo; echo "---- what rank 0 does on the host while its GPU is idle"
     python3 $FD/tools/nsys_idle.py rank0.sqlite 'nonlinear' 20 2>&1 || python3 $FD/tools/nsys_idle.py rank0.sqlite '.' 20 2>&1 \
       || echo "(idle analysis failed)"
     echo; echo "---- CUDA API calls of rank 0 (host time, e.g. waiting in cudaStreamSynchronize)"
-    K=$($NSYS stats -q -r cuda_api_sum rank0.nsys-rep 2>>stats.err)
-    [ -n "$K" ] || K=$($NSYS stats -q -r cudaapisum rank0.nsys-rep 2>>stats.err)
+    K=$($NSYS stats -q --force-export=true -r cuda_api_sum rank0.nsys-rep 2>>stats.err)
+    [ -n "$K" ] || K=$($NSYS stats -q --force-export=true -r cudaapisum rank0.nsys-rep 2>>stats.err)
     echo "$K" | head -22
   else
     echo "no report: see $OUT/nsys/run.log"; tail -20 run.log
@@ -186,9 +188,12 @@ M=$M,l1tex__t_bytes_pipe_lsu_mem_local_op_ld.sum,l1tex__t_bytes_pipe_lsu_mem_loc
 
 # ---- 3. Nsight Compute on rank 0
 if [ -n "$NCU" ] && [ "$NCU_STEPS" -gt 0 ] 2>/dev/null; then
-  echo "== Nsight Compute, set $NCU_SET, launches $NCU_SKIP + 1 .. $NCU_SKIP + $NCU_COUNT matching '$KERNELS'"
+  echo "== Nsight Compute, sections ${NCU_SET:-default}, launches $NCU_SKIP + 1 .. $NCU_SKIP + $NCU_COUNT matching '$KERNELS'"
   mkin $OUT/ncu $NCU_STEPS; cd $OUT/ncu
-  export PROF="$NCU --set $NCU_SET --metrics $M --kernel-name-base demangled -k regex:$KERNELS -s $NCU_SKIP -c $NCU_COUNT --import-source no -f -o $OUT/ncu/rank0"
+  if [ -n "$NCU_SET" ]; then NCU_SEC="--set $NCU_SET"
+  else NCU_SEC=""; for x in SpeedOfLight MemoryWorkloadAnalysis Occupancy LaunchStats WarpStateStats InstructionStats; do NCU_SEC="$NCU_SEC --section $x"; done; fi
+  echo "(Nsight Compute started $(date +%H:%M); if this section stays empty the job ran out of time: lower NCU_COUNT)" >> $SUM
+  export PROF="$NCU $NCU_SEC --metrics $M --kernel-name-base demangled -k regex:$KERNELS -s $NCU_SKIP -c $NCU_COUNT --import-source no -f -o $OUT/ncu/rank0"
   runfd $OUT/rank0.sh $X
   # grid points per rank: nx * ny * nz / ranks
   NPTS=$(cat run.log $OUT/timers/run.log 2>/dev/null | awk '/^grid /{for(i=1;i<=NF;i++){if($i=="nx")nx=$(i+2);if($i=="ny")ny=$(i+2);if($i=="nz")nz=$(i+2)}; gsub(",","",nx);gsub(",","",ny);gsub(",","",nz); printf "%d\n", nx*ny*nz/'$NR'; exit}')
